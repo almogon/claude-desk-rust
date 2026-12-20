@@ -337,6 +337,7 @@ mod tests {
                 text: "fix it\nplease".into(),
                 at: now,
                 attachments: Vec::new(),
+                external: false,
             },
             Item::ToolUse {
                 id: "1".into(),

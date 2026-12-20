@@ -98,6 +98,8 @@ pub enum Item {
         at: DateTime<Local>,
         /// Images / pasted texts sent along (chips in the bubble).
         attachments: Vec<AttachmentSummary>,
+        /// Written by another client of the same session (the terminal).
+        external: bool,
     },
     /// Assistant text. `finalized == false` while it is still streaming.
     AssistantText {
@@ -455,6 +457,11 @@ pub struct Session {
     pub last_assistant_uuid: Option<String>,
     /// Version of the CLI (from `system/init`).
     pub cli_version: Option<String>,
+    /// Last time another client (the terminal) wrote to this session.
+    pub external_activity: Option<DateTime<Local>>,
+    /// Another client wrote turns this process has not seen: restart it with
+    /// `--resume` before the next message. A new process starts clean.
+    pub external_pending: bool,
 }
 
 /// Transcript note for a `system/*` subtype that has no dedicated variant.
@@ -740,6 +747,8 @@ impl Session {
             rewind_points: n.rewind_points,
             last_assistant_uuid: n.last_assistant_uuid,
             cli_version: None,
+            external_activity: None,
+            external_pending: false,
         }
     }
 
@@ -867,6 +876,38 @@ impl Session {
             text,
             at: now,
         });
+    }
+
+    /// Adds lines written by another client (already filtered and deduplicated
+    /// by the watcher) to the transcript.
+    fn apply_external(&mut self, lines: &[Value], now: DateTime<Local>) {
+        let mut first_prompt = None;
+        for v in lines {
+            if !crate::history::is_conversation_line(v) {
+                continue;
+            }
+            let at = v
+                .get("timestamp")
+                .and_then(Value::as_str)
+                .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+                .map_or(now, |d| d.with_timezone(&Local));
+            crate::history::push_line_items(
+                v,
+                at,
+                true,
+                &mut self.transcript,
+                &mut first_prompt,
+                &mut None,
+            );
+            self.external_activity = Some(now);
+            self.external_pending = true;
+        }
+    }
+
+    /// True if another client wrote to this session within the last 10 minutes.
+    pub fn external_recent(&self, now: DateTime<Local>) -> bool {
+        self.external_activity
+            .is_some_and(|t| now.signed_duration_since(t) < chrono::Duration::minutes(10))
     }
 
     // -- streaming text ---------------------------------------------------
@@ -1276,6 +1317,7 @@ impl Session {
                         text: t.clone(),
                         at: now,
                         attachments: Vec::new(),
+                        external: false,
                     }),
                     ContentBlock::ToolResult {
                         tool_use_id,
@@ -1659,6 +1701,7 @@ impl AppState {
                         text: text.clone(),
                         at: now,
                         attachments: attachments.clone(),
+                        external: false,
                     });
                     s.rewind_points.push(RewindPoint {
                         item_index: s.transcript.len() - 1,
@@ -1719,7 +1762,8 @@ impl AppState {
                 SessionEventKind::Stderr(line) => {
                     s.note(NoteKind::Error, line.clone(), now);
                 }
-                SessionEventKind::Exited { error } => {
+                SessionEventKind::External(lines) => s.apply_external(lines, now),
+                SessionEventKind::Exited { error, notice } => {
                     s.close_streaming();
                     s.outstanding_turns = 0;
                     for sub in &mut s.subagents {
@@ -1731,8 +1775,11 @@ impl AppState {
                     s.status = SessionStatus::Finished {
                         error: error.clone(),
                     };
-                    if let Some(e) = error {
-                        s.note(NoteKind::Error, e.clone(), now);
+                    // An abnormal exit already carries the code and stderr tail.
+                    match (error, notice) {
+                        (Some(e), _) => s.note(NoteKind::Error, e.clone(), now),
+                        (None, Some(n)) => s.note(NoteKind::Info, n.clone(), now),
+                        (None, None) => {}
                     }
                 }
             }

@@ -122,6 +122,24 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, actions: &mut Vec<Action>) {
                             .on_hover_text(wt.path.display().to_string());
                     }
 
+                    // Another client (the terminal) wrote to this session recently
+                    let in_terminal = active
+                        .and_then(|k| app.state.session(k))
+                        .is_some_and(|s| s.external_recent(chrono::Local::now()));
+                    if in_terminal {
+                        Frame::new()
+                            .fill(theme::tint(amber(), 38))
+                            .corner_radius(R_CHIP)
+                            .inner_margin(Margin::symmetric(9, 2))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("Also open in terminal").small().color(amber()));
+                            })
+                            .response
+                            .on_hover_text(
+                                "This conversation was used from a terminal in the last 10 minutes.",
+                            );
+                    }
+
                     // Mode
                     let mut mode = live_mode.unwrap_or_else(|| app.settings.mode.clone());
                     let before = mode.clone();

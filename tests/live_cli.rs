@@ -62,3 +62,35 @@ fn real_cli_roundtrip() {
         SessionStatus::Finished { error: None }
     ));
 }
+
+/// Manual repro for "resume closes immediately": resumes the session given by
+/// `DECK_REPRO_ID` from `DECK_REPRO_DIR` exactly like the deck does, keeps
+/// stdin open ~20 s and prints every event.
+#[test]
+#[ignore = "manual repro; launches the real `claude` CLI"]
+fn repro_resume_exit() {
+    let (Ok(dir), Ok(id)) = (
+        std::env::var("DECK_REPRO_DIR"),
+        std::env::var("DECK_REPRO_ID"),
+    ) else {
+        return;
+    };
+    let key = SessionKey::new();
+    let (tx, rx) = event_channel();
+    let mut cfg = SessionConfig::new(&dir);
+    cfg.model = Some("haiku".into());
+    cfg.resume = Some(id);
+    println!("args: {:?}", cfg.args());
+    let handle = SessionHandle::spawn(key, &cfg, tx, Arc::new(|| {})).expect("spawn");
+    let end = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < end {
+        if let Ok(ev) = rx.recv_timeout(Duration::from_secs(1)) {
+            let dbg = format!("{:?}", ev.kind);
+            println!("{:.300}", dbg);
+            if matches!(ev.kind, SessionEventKind::Exited { .. }) {
+                break;
+            }
+        }
+    }
+    handle.kill();
+}

@@ -148,8 +148,16 @@ pub enum SessionEventKind {
     /// A line written by the CLI to stderr.
     Stderr(String),
     /// The process ended. `error` is `Some` when it ended abnormally (and was
-    /// not killed by the client).
-    Exited { error: Option<String> },
+    /// not killed by the client). `notice` is `Some` whenever the process
+    /// ended on its own (exit code and last stderr lines, even for code 0), so
+    /// the user can tell why a conversation closed.
+    Exited {
+        error: Option<String>,
+        notice: Option<String>,
+    },
+    /// New lines of the session's `.jsonl` written by another client (for
+    /// example the interactive CLI in a terminal). See [`crate::terminal_sync`].
+    External(Vec<serde_json::Value>),
 }
 
 /// Creates the event channel (sender goes to [`SessionHandle::spawn`], the
@@ -244,6 +252,18 @@ impl SessionConfig {
         }
         a
     }
+}
+
+/// Text of the note added when the CLI process ends without being killed by
+/// the client: the exit code plus the last stderr lines.
+pub fn exit_notice(code: Option<i32>, stderr_tail: &[String]) -> String {
+    let code = code.map_or_else(|| "unknown".to_owned(), |c| c.to_string());
+    let mut msg = format!("Claude Code exited (code {code})");
+    if !stderr_tail.is_empty() {
+        msg.push_str(". Last stderr lines: ");
+        msg.push_str(&stderr_tail.join(" | "));
+    }
+    msg
 }
 
 /// Locates the `claude` executable: PATH first (via `which`), then
@@ -471,29 +491,35 @@ impl SessionHandle {
             };
             let _ = reader.await;
             let _ = err_task.await;
-            let error = if killed_w.load(Ordering::SeqCst) {
-                None
+            let (error, notice) = if killed_w.load(Ordering::SeqCst) {
+                (None, None)
             } else {
                 match status {
-                    Ok(s) if s.success() => None,
                     Ok(s) => {
                         let tail: Vec<String> =
                             stderr_tail.lock().unwrap().iter().cloned().collect();
-                        let code = s
-                            .code()
-                            .map(|c| c.to_string())
-                            .unwrap_or_else(|| "unknown".into());
-                        let mut msg = format!("Claude Code exited with code {code}.");
-                        if !tail.is_empty() {
-                            msg.push(' ');
-                            msg.push_str(&tail.join(" | "));
-                        }
-                        Some(msg)
+                        let notice = exit_notice(s.code(), &tail);
+                        let error = (!s.success()).then(|| {
+                            let code = s
+                                .code()
+                                .map(|c| c.to_string())
+                                .unwrap_or_else(|| "unknown".into());
+                            let mut msg = format!("Claude Code exited with code {code}.");
+                            if !tail.is_empty() {
+                                msg.push(' ');
+                                msg.push_str(&tail.join(" | "));
+                            }
+                            msg
+                        });
+                        (error, Some(notice))
                     }
-                    Err(e) => Some(format!("Error waiting for the Claude Code process: {e}")),
+                    Err(e) => (
+                        Some(format!("Error waiting for the Claude Code process: {e}")),
+                        None,
+                    ),
                 }
             };
-            em.emit(SessionEventKind::Exited { error });
+            em.emit(SessionEventKind::Exited { error, notice });
         });
 
         emitter.emit(SessionEventKind::Spawned { pid });

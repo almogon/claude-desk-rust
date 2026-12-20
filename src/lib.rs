@@ -18,6 +18,7 @@ pub mod session;
 pub mod star_icon;
 pub mod state;
 pub mod status_line;
+pub mod terminal_sync;
 pub mod tools;
 pub mod ui;
 

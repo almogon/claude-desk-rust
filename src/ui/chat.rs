@@ -556,7 +556,10 @@ fn item_view(
 ) {
     match item {
         Item::UserText {
-            text, attachments, ..
+            text,
+            attachments,
+            external,
+            ..
         } => {
             Frame::new()
                 .fill(raised())
@@ -597,6 +600,13 @@ fn item_view(
                             }
                             if !text.is_empty() {
                                 ui.label(text);
+                            }
+                            if *external {
+                                ui.label(
+                                    RichText::new("· from terminal")
+                                        .small()
+                                        .color(muted_color()),
+                                );
                             }
                         });
                     });
