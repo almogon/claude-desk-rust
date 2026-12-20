@@ -10,7 +10,7 @@ use egui::text::CCursor;
 use egui::text_selection::CCursorRange;
 use egui::{Event, Frame, Key, Margin, Modifiers, RichText, ScrollArea, Stroke, TextEdit, Ui};
 
-use super::theme::{self, ACCENT, BG, LINE, MUTED, R_CARD, RAISED, RED, SURFACE};
+use super::theme::{self, R_CARD, accent, bg, line, muted_color, raised, red, surface};
 use super::{Action, DeckApp, native, pickers, reading_column, trunc};
 use crate::input_tools::{PromptHistory, apply_mention, mention_query, next_mode, rank_files};
 use crate::protocol::{Attachment, SlashCommand};
@@ -210,8 +210,8 @@ fn chips_row(ui: &mut Ui, atts: &[Attachment]) -> Option<usize> {
     ui.horizontal_wrapped(|ui| {
         for (i, a) in atts.iter().enumerate() {
             Frame::new()
-                .fill(SURFACE)
-                .stroke(Stroke::new(1.0, LINE))
+                .fill(surface())
+                .stroke(Stroke::new(1.0, line()))
                 .corner_radius(R_CARD)
                 .inner_margin(Margin::symmetric(6, 4))
                 .show(ui, |ui| {
@@ -227,7 +227,7 @@ fn chips_row(ui: &mut Ui, atts: &[Attachment]) -> Option<usize> {
                                 .corner_radius(4),
                             );
                         }
-                        ui.label(RichText::new(a.label()).small().color(MUTED));
+                        ui.label(RichText::new(a.label()).small().color(muted_color()));
                         if ui
                             .small_button("×")
                             .on_hover_text("Remove attachment")
@@ -270,7 +270,7 @@ pub fn popup_open(ctx: &egui::Context) -> bool {
 /// Draws one popup row; returns true if it was clicked.
 fn command_row(ui: &mut Ui, c: &SlashCommand, selected: bool, id: egui::Id) -> bool {
     let fill = if selected {
-        ACCENT.gamma_multiply(0.2)
+        accent().gamma_multiply(0.2)
     } else {
         egui::Color32::TRANSPARENT
     };
@@ -282,7 +282,7 @@ fn command_row(ui: &mut Ui, c: &SlashCommand, selected: bool, id: egui::Id) -> b
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 let name = RichText::new(format!("/{}", c.name)).strong();
-                ui.label(if selected { name.color(ACCENT) } else { name });
+                ui.label(if selected { name.color(accent()) } else { name });
                 if !c.argument_hint.is_empty() {
                     ui.label(theme::muted(c.argument_hint.as_str()));
                 }
@@ -323,19 +323,19 @@ fn status_line(
         .data(|d| d.get_temp::<f64>(ctrl_c_id()))
         .is_some_and(|t| now - t < 2.0);
     let (text, color) = if ctrl_c {
-        ("Press Ctrl+C again to exit", MUTED)
+        ("Press Ctrl+C again to exit", muted_color())
     } else if kind == InputKind::Bash {
-        ("! for bash mode", theme::PINK)
+        ("! for bash mode", theme::pink())
     } else if kind == InputKind::Memory {
-        ("# to memorize", theme::BLUE)
+        ("# to memorize", theme::blue())
     } else {
         match mode {
-            Some("acceptEdits") => ("⏵⏵ accept edits on (shift+tab to cycle)", theme::PURPLE),
-            Some("plan") => ("⏸ plan mode on (shift+tab to cycle)", theme::TEAL),
+            Some("acceptEdits") => ("⏵⏵ accept edits on (shift+tab to cycle)", theme::purple()),
+            Some("plan") => ("⏸ plan mode on (shift+tab to cycle)", theme::teal()),
             Some("auto" | "bypassPermissions") => {
-                ("⏵⏵ auto mode on (shift+tab to cycle)", theme::AMBER)
+                ("⏵⏵ auto mode on (shift+tab to cycle)", theme::amber())
             }
-            _ => ("? for shortcuts", MUTED),
+            _ => ("? for shortcuts", muted_color()),
         }
     };
     if ctrl_c {
@@ -352,7 +352,7 @@ fn status_line(
                 ui.label(
                     RichText::new(format!("Context left until auto-compact: {p:.0}%"))
                         .small()
-                        .color(MUTED),
+                        .color(muted_color()),
                 );
             });
         }
@@ -368,7 +368,7 @@ fn status_line(
             };
             let color = sp
                 .color
-                .map_or(MUTED, |(r, g, b)| egui::Color32::from_rgb(r, g, b));
+                .map_or(muted_color(), |(r, g, b)| egui::Color32::from_rgb(r, g, b));
             job.append(
                 &sp.text,
                 0.0,
@@ -405,15 +405,15 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, key: SessionKey, actions: &mut Vec<A
     egui::Panel::bottom("input_panel")
         .frame(
             Frame::new()
-                .fill(BG)
+                .fill(bg())
                 .inner_margin(Margin::symmetric(14, 10)),
         )
         .show(ui, |ui| {
             if !alive || matches!(status, SessionStatus::Finished { .. }) {
                 reading_column(ui, |ui| {
                     Frame::new()
-                        .fill(SURFACE)
-                        .stroke(Stroke::new(1.0, LINE))
+                        .fill(surface())
+                        .stroke(Stroke::new(1.0, line()))
                         .corner_radius(R_CARD)
                         .inner_margin(Margin::symmetric(12, 10))
                         .show(ui, |ui| {
@@ -421,9 +421,9 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, key: SessionKey, actions: &mut Vec<A
                             ui.horizontal(|ui| {
                                 ui.label(theme::muted("The conversation has ended."));
                                 let btn = egui::Button::new(
-                                    RichText::new("Resume conversation").color(BG),
+                                    RichText::new("Resume conversation").color(bg()),
                                 )
-                                .fill(ACCENT)
+                                .fill(accent())
                                 .stroke(Stroke::NONE);
                                 if ui
                                     .add_enabled(has_id, btn)
@@ -758,7 +758,7 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, key: SessionKey, actions: &mut Vec<A
                 let search_id = ui.make_persistent_id(("search", key.0));
                 popup_frame(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("search prompts:").color(MUTED));
+                        ui.label(RichText::new("search prompts:").color(muted_color()));
                         let r = ui.add(
                             TextEdit::singleline(&mut st.query)
                                 .id(search_id)
@@ -787,7 +787,7 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, key: SessionKey, actions: &mut Vec<A
             if let Some(sv) = draft.save.as_mut() {
                 let sel = sv.sel;
                 popup_frame(ui, |ui| {
-                    ui.label(RichText::new("Save to:").color(MUTED));
+                    ui.label(RichText::new("Save to:").color(muted_color()));
                     if plain_row(
                         ui,
                         "1. Project memory (./CLAUDE.md)",
@@ -873,15 +873,15 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, key: SessionKey, actions: &mut Vec<A
                 InputKind::Normal
             };
             let (prefix, kind_color) = match kind {
-                InputKind::Bash => ("!", Some(theme::PINK)),
-                InputKind::Memory => ("#", Some(theme::BLUE)),
+                InputKind::Bash => ("!", Some(theme::pink())),
+                InputKind::Memory => ("#", Some(theme::blue())),
                 InputKind::Normal => (">", None),
             };
-            let border = kind_color.unwrap_or(if focused { theme::LINE_FOCUS } else { LINE });
+            let border = kind_color.unwrap_or(if focused { theme::line_focus() } else { line() });
             let mut send = enter;
             reading_column(ui, |ui| {
                 Frame::new()
-                    .fill(RAISED)
+                    .fill(raised())
                     .stroke(Stroke::new(1.0, border))
                     .corner_radius(R_CARD)
                     .inner_margin(Margin::symmetric(10, 8))
@@ -894,7 +894,9 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, key: SessionKey, actions: &mut Vec<A
                             ui.add_space(4.0);
                         }
                         ui.horizontal_top(|ui| {
-                            ui.label(RichText::new(prefix).color(kind_color.unwrap_or(MUTED)));
+                            ui.label(
+                                RichText::new(prefix).color(kind_color.unwrap_or(muted_color())),
+                            );
                             let btn_w = 92.0;
                             let edit_w = (ui.available_width() - btn_w - 8.0).max(80.0);
                             let line_h = ui.text_style_height(&egui::TextStyle::Body);
@@ -917,8 +919,8 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, key: SessionKey, actions: &mut Vec<A
                                 !draft.text.trim().is_empty() || !draft.attachments.is_empty();
                             let stop = status == SessionStatus::Running && !has_content;
                             if stop {
-                                let b = egui::Button::new(RichText::new("Stop").color(RED))
-                                    .stroke(Stroke::new(1.0, RED));
+                                let b = egui::Button::new(RichText::new("Stop").color(red()))
+                                    .stroke(Stroke::new(1.0, red()));
                                 if ui
                                     .add_sized([btn_w, 28.0], b)
                                     .on_hover_text("Esc")
@@ -927,8 +929,8 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, key: SessionKey, actions: &mut Vec<A
                                     actions.push(Action::Interrupt(key));
                                 }
                             } else {
-                                let b = egui::Button::new(RichText::new("Send").color(BG))
-                                    .fill(ACCENT)
+                                let b = egui::Button::new(RichText::new("Send").color(bg()))
+                                    .fill(accent())
                                     .stroke(Stroke::NONE);
                                 if ui
                                     .add_enabled_ui(has_content, |ui| {
@@ -1005,8 +1007,8 @@ fn prompt_entries(
 pub(super) fn popup_frame(ui: &mut Ui, add: impl FnOnce(&mut Ui)) -> Option<egui::Rect> {
     reading_column(ui, |ui| {
         let r = Frame::new()
-            .fill(SURFACE)
-            .stroke(Stroke::new(1.0, LINE))
+            .fill(surface())
+            .stroke(Stroke::new(1.0, line()))
             .corner_radius(R_CARD)
             .inner_margin(Margin::symmetric(6, 4))
             .show(ui, |ui| {
@@ -1021,7 +1023,7 @@ pub(super) fn popup_frame(ui: &mut Ui, add: impl FnOnce(&mut Ui)) -> Option<egui
 /// One-line popup row; returns true if clicked.
 pub(super) fn plain_row(ui: &mut Ui, text: &str, selected: bool, id: egui::Id) -> bool {
     let fill = if selected {
-        ACCENT.gamma_multiply(0.2)
+        accent().gamma_multiply(0.2)
     } else {
         egui::Color32::TRANSPARENT
     };
@@ -1032,7 +1034,7 @@ pub(super) fn plain_row(ui: &mut Ui, text: &str, selected: bool, id: egui::Id) -
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             let t = RichText::new(text);
-            ui.add(egui::Label::new(if selected { t.color(ACCENT) } else { t }).truncate());
+            ui.add(egui::Label::new(if selected { t.color(accent()) } else { t }).truncate());
         });
     ui.interact(inner.response.rect, id, egui::Sense::click())
         .clicked()

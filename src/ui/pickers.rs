@@ -4,7 +4,7 @@
 use egui::{Key, Modifiers, RichText, Ui};
 
 use super::input::{plain_row, popup_frame};
-use super::theme::MUTED;
+use super::theme::muted_color;
 use crate::history::HistoryEntry;
 use crate::session::SessionKey;
 
@@ -93,7 +93,7 @@ pub fn show(ui: &mut Ui, p: &mut Picker) -> Outcome {
     });
     let id = ui.make_persistent_id(("picker", p.key.0));
     popup_frame(ui, |ui| {
-        ui.label(RichText::new(&p.title).color(MUTED));
+        ui.label(RichText::new(&p.title).color(muted_color()));
         for (i, item) in p.items.iter().enumerate() {
             let mut text = format!("{}. {}", i + 1, item.label);
             if item.checked {

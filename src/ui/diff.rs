@@ -2,7 +2,7 @@
 
 use egui::{Align, Align2, FontId, Frame, Layout, Margin, RichText, ScrollArea, Sense, Ui, vec2};
 
-use super::theme::{self, AMBER, BLUE, LINE, MUTED, OK, RAISED, RED, SURFACE, TEXT};
+use super::theme::{self, amber, blue, line, muted_color, ok, raised, red, surface, text};
 use super::{Action, DeckApp, DiffOutcome};
 use crate::git::{FileDiff, FileStatus, LineKind};
 
@@ -26,8 +26,8 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, actions: &mut Vec<Action>) {
         .size_range(MIN_WIDTH..=max_w)
         .frame(
             Frame::new()
-                .fill(SURFACE)
-                .stroke(egui::Stroke::new(1.0, LINE))
+                .fill(surface())
+                .stroke(egui::Stroke::new(1.0, line()))
                 .inner_margin(Margin::same(10)),
         )
         .show(ui, |ui| {
@@ -64,7 +64,7 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, actions: &mut Vec<Action>) {
                     ui.label(theme::muted("The folder is not a git repository"));
                 }
                 DiffOutcome::Error(e) => {
-                    ui.label(RichText::new(e).color(RED));
+                    ui.label(RichText::new(e).color(red()));
                 }
                 DiffOutcome::Files(files) if files.is_empty() => {
                     ui.label(theme::muted("No changes"));
@@ -99,11 +99,11 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, actions: &mut Vec<Action>) {
 
 fn status_style(s: FileStatus) -> (&'static str, egui::Color32) {
     match s {
-        FileStatus::Added => ("A", OK),
-        FileStatus::Modified => ("M", AMBER),
-        FileStatus::Deleted => ("D", RED),
-        FileStatus::Renamed => ("R", BLUE),
-        FileStatus::Untracked => ("U", MUTED),
+        FileStatus::Added => ("A", ok()),
+        FileStatus::Modified => ("M", amber()),
+        FileStatus::Deleted => ("D", red()),
+        FileStatus::Renamed => ("R", blue()),
+        FileStatus::Untracked => ("U", muted_color()),
     }
 }
 
@@ -114,9 +114,9 @@ fn file_row(ui: &mut Ui, f: &FileDiff, selected: bool) -> egui::Response {
             rect,
             4,
             if selected {
-                RAISED
+                raised()
             } else {
-                theme::tint(RAISED, 140)
+                theme::tint(raised(), 140)
             },
         );
     }
@@ -138,7 +138,7 @@ fn file_row(ui: &mut Ui, f: &FileDiff, selected: bool) -> egui::Response {
         Align2::RIGHT_CENTER,
         removed,
         mono.clone(),
-        RED,
+        red(),
     );
     x = r.left() - 8.0;
     let r = p.text(
@@ -146,7 +146,7 @@ fn file_row(ui: &mut Ui, f: &FileDiff, selected: bool) -> egui::Response {
         Align2::RIGHT_CENTER,
         format!("+{}", f.added),
         mono.clone(),
-        OK,
+        ok(),
     );
     let clip = egui::Rect::from_min_max(
         rect.min + vec2(26.0, 0.0),
@@ -157,7 +157,7 @@ fn file_row(ui: &mut Ui, f: &FileDiff, selected: bool) -> egui::Response {
         Align2::LEFT_CENTER,
         &f.path,
         mono,
-        TEXT,
+        text(),
     );
     resp.on_hover_text(&f.path)
 }
@@ -200,10 +200,10 @@ fn file_body(ui: &mut Ui, f: &FileDiff) {
                 let (rect, _) =
                     ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
                 let (bg, color, prefix, text) = match row {
-                    Row::Header(h) => (None, MUTED, "", *h),
-                    Row::Line(LineKind::Add, t) => (Some(theme::tint(OK, 40)), TEXT, "+ ", *t),
-                    Row::Line(LineKind::Del, t) => (Some(theme::tint(RED, 40)), TEXT, "− ", *t),
-                    Row::Line(LineKind::Context, t) => (None, TEXT, "  ", *t),
+                    Row::Header(h) => (None, muted_color(), "", *h),
+                    Row::Line(LineKind::Add, t) => (Some(theme::diff_add_bg()), text(), "+ ", *t),
+                    Row::Line(LineKind::Del, t) => (Some(theme::diff_del_bg()), text(), "− ", *t),
+                    Row::Line(LineKind::Context, t) => (None, text(), "  ", *t),
                 };
                 if let Some(bg) = bg {
                     ui.painter().rect_filled(rect, 0, bg);

@@ -2,7 +2,7 @@
 
 use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Ui, vec2};
 
-use super::theme::{self, ACCENT, AMBER, LINE, MUTED, OK, R_CHIP, RED, SURFACE, TEXT};
+use super::theme::{self, R_CHIP, amber, line, muted_color, ok, red, surface, text};
 use super::{
     Action, DeckApp, FolderTarget, MODELS, MODES, Selected, model_label, short_dir, trunc,
 };
@@ -61,17 +61,13 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, actions: &mut Vec<Action>) {
     egui::Panel::top("header")
         .frame(
             Frame::new()
-                .fill(SURFACE)
-                .stroke(egui::Stroke::new(1.0, LINE))
+                .fill(surface())
+                .stroke(egui::Stroke::new(1.0, line()))
                 .inner_margin(Margin::symmetric(14, 8)),
         )
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.add(
-                    egui::Image::new(egui::include_image!("../../assets/icon.svg"))
-                        .fit_to_exact_size(vec2(22.0, 22.0)),
-                );
-                ui.label(theme::semibold("Claude").size(17.0).color(ACCENT));
+                super::menu::button(ui, app, actions);
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     // Diff panel toggle (rightmost)
@@ -96,7 +92,7 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, actions: &mut Vec<Action>) {
                         Some(k) if app.is_fresh(k) => FolderTarget::Replace(k),
                         Some(_) => FolderTarget::NewConversation,
                     };
-                    chip(ui, &trunc(&short_dir(&path), 22), TEXT, |ui| {
+                    chip(ui, &trunc(&short_dir(&path), 22), text(), |ui| {
                         ui.label(theme::muted(path.clone()));
                         ui.separator();
                         let (label, tip) = match target {
@@ -116,11 +112,11 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, actions: &mut Vec<Action>) {
                     // Worktree branch of the conversation
                     if let Some(wt) = &worktree {
                         Frame::new()
-                            .fill(theme::tint(OK, 38))
+                            .fill(theme::tint(ok(), 38))
                             .corner_radius(R_CHIP)
                             .inner_margin(Margin::symmetric(9, 2))
                             .show(ui, |ui| {
-                                ui.label(RichText::new(trunc(&wt.branch, 34)).small().color(OK));
+                                ui.label(RichText::new(trunc(&wt.branch, 34)).small().color(ok()));
                             })
                             .response
                             .on_hover_text(wt.path.display().to_string());
@@ -130,9 +126,9 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, actions: &mut Vec<Action>) {
                     let mut mode = live_mode.unwrap_or_else(|| app.settings.mode.clone());
                     let before = mode.clone();
                     let mode_color = match mode.as_str() {
-                        "plan" => AMBER,
-                        "bypassPermissions" => RED,
-                        _ => TEXT,
+                        "plan" => amber(),
+                        "bypassPermissions" => red(),
+                        _ => text(),
                     };
                     let mut mode_tip = "Permission mode".to_owned();
                     if live.is_none() {
@@ -168,7 +164,7 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, actions: &mut Vec<Action>) {
                         .filter_map(|s| s.model.clone())
                         .collect();
                     let label = |m: &str| model_label(m, seen.iter().map(String::as_str));
-                    chip(ui, &label(&model), TEXT, |ui| {
+                    chip(ui, &label(&model), text(), |ui| {
                         for m in MODELS {
                             if ui.selectable_label(model == m, label(m)).clicked() {
                                 model = m.to_owned();
@@ -199,7 +195,11 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, actions: &mut Vec<Action>) {
                         let Some(t) = conv_title else { return };
                         let t = trunc(&t, 56);
                         let font = egui::FontId::new(15.0, theme::semibold_family());
-                        let tw = ui.painter().layout_no_wrap(t.clone(), font, TEXT).size().x;
+                        let tw = ui
+                            .painter()
+                            .layout_no_wrap(t.clone(), font, text())
+                            .size()
+                            .x;
                         ui.add_space(((ui.available_width() - tw) / 2.0).max(8.0));
                         ui.label(theme::semibold(t).size(15.0));
                     });
@@ -211,14 +211,17 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, actions: &mut Vec<Action>) {
         egui::Panel::top("error_strip")
             .frame(
                 Frame::new()
-                    .fill(theme::tint(RED, 40))
+                    .fill(theme::tint(red(), 40))
                     .inner_margin(Margin::symmetric(14, 6)),
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(e).color(RED));
+                    ui.label(RichText::new(e).color(red()));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button(RichText::new("Close").color(MUTED)).clicked() {
+                        if ui
+                            .button(RichText::new("Close").color(muted_color()))
+                            .clicked()
+                        {
                             app.error = None;
                         }
                     });

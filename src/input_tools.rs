@@ -219,8 +219,19 @@ pub fn rank_files<'a>(index: &'a [String], query: &str, max: usize) -> Vec<&'a s
 /// Files under `cwd` (relative, `/`-separated), honoring `.gitignore` and
 /// skipping hidden entries, up to `limit` entries.
 pub fn build_file_index(cwd: &Path, limit: usize) -> Vec<String> {
+    build_file_index_with(cwd, limit, true)
+}
+
+/// Like [`build_file_index`]; with `respect_gitignore` false the git ignore
+/// files (`.gitignore`, global, `.git/info/exclude`) are not applied.
+pub fn build_file_index_with(cwd: &Path, limit: usize, respect_gitignore: bool) -> Vec<String> {
     let mut out = Vec::new();
-    let walker = ignore::WalkBuilder::new(cwd).require_git(false).build();
+    let walker = ignore::WalkBuilder::new(cwd)
+        .require_git(false)
+        .git_ignore(respect_gitignore)
+        .git_global(respect_gitignore)
+        .git_exclude(respect_gitignore)
+        .build();
     for entry in walker.flatten() {
         if !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;

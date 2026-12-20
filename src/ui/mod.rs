@@ -8,9 +8,11 @@ pub mod diff;
 pub mod header;
 pub mod inline_diff;
 pub mod input;
+pub mod menu;
 pub mod native;
 pub mod permission;
 pub mod pickers;
+pub mod settings;
 pub mod sidebar;
 mod statusline;
 pub mod subagents;
@@ -125,6 +127,10 @@ pub struct Settings {
     pub diff_open: bool,
     /// Run new conversations in their own git worktree (when the folder is a repo).
     pub use_worktree: bool,
+    /// Name of the active theme (custom themes first, then presets).
+    pub theme: String,
+    /// User-defined palettes.
+    pub custom_themes: Vec<theme::CustomTheme>,
 }
 
 impl Default for Settings {
@@ -141,6 +147,8 @@ impl Default for Settings {
             show_test_sessions: false,
             diff_open: false,
             use_worktree: false,
+            theme: theme::DEFAULT_THEME.into(),
+            custom_themes: Vec::new(),
         }
     }
 }
@@ -221,6 +229,11 @@ pub enum Action {
     RefreshUsage,
     RefreshDiff,
     ToggleDiff,
+    /// Run a native command on the active session (menu entries).
+    Native(native::NativeCmd),
+    OpenSettings(settings::SettingsTab),
+    OpenAbout,
+    Quit,
 }
 
 /// Launch options of a CLI process beyond folder / resume.
@@ -313,6 +326,12 @@ pub struct DeckApp {
     /// thread whenever the folder changes.
     repo_cache: Option<(String, bool)>,
     repo_pending: Option<String>,
+    /// Options read from the CLI's settings file that the deck itself honors.
+    pub cli_opts: settings::CliOptions,
+    /// Open Settings window tab (not persisted).
+    pub settings_open: Option<settings::SettingsTab>,
+    settings_ui: settings::SettingsUi,
+    about_open: bool,
     ctx: egui::Context,
     events: Chan<SessionEvent>,
     notifier: Notifier,
@@ -334,11 +353,15 @@ impl DeckApp {
     /// Builds the app, restoring persisted settings and installing the theme.
     pub fn new(cc: &eframe::CreationContext<'_>) -> DeckApp {
         egui_extras::install_image_loaders(&cc.egui_ctx);
-        theme::apply(&cc.egui_ctx);
         let settings: Settings = cc
             .storage
             .and_then(|s| eframe::get_value(s, "settings"))
             .unwrap_or_default();
+        theme::set_palette(
+            &cc.egui_ctx,
+            theme::resolve_theme(&settings.theme, &settings.custom_themes),
+        );
+        theme::apply(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
         let repaint_ctx = ctx.clone();
         let notifier: Notifier = Arc::new(move || repaint_ctx.request_repaint());
@@ -375,6 +398,10 @@ impl DeckApp {
             diff_dirty: false,
             repo_cache: None,
             repo_pending: None,
+            cli_opts: settings::CliOptions::default(),
+            settings_open: None,
+            settings_ui: settings::SettingsUi::default(),
+            about_open: false,
             ctx,
             events: Chan::new(),
             notifier,
@@ -391,6 +418,7 @@ impl DeckApp {
             shell_chan: Chan::new(),
             status_chan: Chan::new(),
         };
+        app.load_cli_settings();
         app.refresh_history();
         app
     }
@@ -451,6 +479,7 @@ impl DeckApp {
                         ) | SessionStatus::Finished { .. }
                     )
                 )
+                && self.cli_opts.notifications
                 && !self.ctx.input(|i| i.focused)
             {
                 self.ctx
@@ -708,8 +737,10 @@ impl DeckApp {
         }
         self.file_cache.insert(cwd.to_owned(), None);
         let (tx, ctx, cwd) = (self.files_chan.tx.clone(), self.ctx.clone(), cwd.to_owned());
+        let respect = self.cli_opts.respect_gitignore;
         std::thread::spawn(move || {
-            let list = input_tools::build_file_index(std::path::Path::new(&cwd), 20_000);
+            let list =
+                input_tools::build_file_index_with(std::path::Path::new(&cwd), 20_000, respect);
             let _ = tx.send((cwd, list));
             ctx.request_repaint();
         });
@@ -904,6 +935,14 @@ impl DeckApp {
     pub fn perform(&mut self, action: Action) {
         match action {
             Action::NewConversation => self.new_conversation(),
+            Action::Native(cmd) => {
+                if let Some(k) = self.active_key() {
+                    self.run_native(k, cmd);
+                }
+            }
+            Action::OpenSettings(tab) => self.open_settings(tab),
+            Action::OpenAbout => self.about_open = true,
+            Action::Quit => self.ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Action::Select(k) => self.selected = Some(Selected::Session(k)),
             Action::OpenHistory(entry) => {
                 let tx = self.load_chan.tx.clone();
@@ -1176,6 +1215,9 @@ impl DeckApp {
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
             actions.push(Action::NewConversation);
         }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Comma)) {
+            actions.push(Action::OpenSettings(settings::SettingsTab::General));
+        }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
             ctx.memory_mut(|m| m.request_focus(sidebar::filter_id()));
         }
@@ -1191,9 +1233,12 @@ impl DeckApp {
         {
             s.view_start = s.transcript.len();
         }
+        // Settings, About and the menu own Esc while open (they close on it).
+        let overlay =
+            self.settings_open.is_some() || self.about_open || egui::Popup::is_any_open(ctx);
         // Esc with an empty box and queued messages takes them back (no interrupt).
         if let Some(k) = self.active_key()
-            && !input::popup_open(ctx)
+            && !(overlay || input::popup_open(ctx))
             && self.queues.get(&k).is_some_and(|q| !q.is_empty())
             && self.drafts.get(&k).is_none_or(|d| d.text.trim().is_empty())
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
@@ -1206,7 +1251,7 @@ impl DeckApp {
                 .state
                 .session(k)
                 .is_some_and(|s| s.status == SessionStatus::Running)
-            && !input::popup_open(ctx)
+            && !(overlay || input::popup_open(ctx))
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
         {
             actions.push(Action::Interrupt(k));
@@ -1216,7 +1261,7 @@ impl DeckApp {
         if let Some(k) = self.active_key()
             && self.is_alive(k)
             && self.picker.is_none()
-            && !input::popup_open(ctx)
+            && !(overlay || input::popup_open(ctx))
             && self.queues.get(&k).is_none_or(Vec::is_empty)
             && self
                 .drafts
@@ -1273,6 +1318,8 @@ impl eframe::App for DeckApp {
         diff::show(ui, self, &mut actions);
         chat::show(ui, self, &mut actions);
         sidebar::confirm_delete(ui.ctx(), self, &mut actions);
+        settings::show(ui.ctx(), self);
+        menu::about_window(ui.ctx(), &mut self.about_open);
 
         // Ctrl+C with nothing to copy and an empty box: show the exit hint.
         let copied = ui.ctx().output(|o| {
@@ -1309,47 +1356,8 @@ impl eframe::App for DeckApp {
 /// Rasterizes the 8-point star into a window icon (no external assets needed).
 pub fn window_icon() -> egui::IconData {
     const N: u32 = 64;
-    const SS: u32 = 4;
-    let (outer, inner, c) = (30.0_f32, 8.5_f32, 32.0_f32);
-    let poly: Vec<(f32, f32)> = (0..16)
-        .map(|i| {
-            let a = std::f32::consts::TAU * i as f32 / 16.0 - std::f32::consts::FRAC_PI_2;
-            let r = if i % 2 == 0 { outer } else { inner };
-            (c + r * a.cos(), c + r * a.sin())
-        })
-        .collect();
-    let inside = |x: f32, y: f32| {
-        let mut hit = false;
-        let mut j = poly.len() - 1;
-        for i in 0..poly.len() {
-            let (xi, yi) = poly[i];
-            let (xj, yj) = poly[j];
-            if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
-                hit = !hit;
-            }
-            j = i;
-        }
-        hit
-    };
-    let mut rgba = Vec::with_capacity((N * N * 4) as usize);
-    for py in 0..N {
-        for px in 0..N {
-            let mut cnt = 0;
-            for sy in 0..SS {
-                for sx in 0..SS {
-                    let x = px as f32 + (sx as f32 + 0.5) / SS as f32;
-                    let y = py as f32 + (sy as f32 + 0.5) / SS as f32;
-                    if inside(x, y) {
-                        cnt += 1;
-                    }
-                }
-            }
-            let a = (cnt * 255 / (SS * SS)) as u8;
-            rgba.extend_from_slice(&[0xD9, 0x77, 0x57, a]);
-        }
-    }
     egui::IconData {
-        rgba,
+        rgba: crate::star_icon::rasterize(N),
         width: N,
         height: N,
     }

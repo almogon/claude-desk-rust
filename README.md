@@ -1,23 +1,31 @@
-# claude-desktop
+# claude-deck
 
 Personal desktop client for [Claude Code](https://claude.com/claude-code), written in Rust with egui/eframe. It wraps the installed `claude` CLI in headless `stream-json` mode, so it reuses your login, subscription, `CLAUDE.md` files, skills, agents and settings.
 
-## Features (v0.1)
+## Features
 
-- **Visual system**: IBM Plex Sans/Mono embedded; session state is one colour across sidebar, header chip and chat (working = orange, needs permission = amber, waiting for you = blue, finished = grey, error = red).
-- **Header**: icon, active conversation title with a state chip, and model / permission mode / folder dropdown chips. Model and mode apply live to the active session.
-- **Sidebar**: conversations grouped as *Running*, *Pending* and *Finished* (empty groups hidden), plus the Claude Code history from `~/.claude/projects` grouped by day, with search, folder filter, a toggle for test sessions (hidden by default) and resume.
-- **Conversation view**: full-width reading column, streaming markdown, compact tool rows (grouped when consecutive), a live "working" line, inline permission cards (allow / allow always / deny with reason), answering Claude's questions (`AskUserQuestion`: single/multiple choice or free text), plan approval with a choice of the next mode (auto / accept edits / ask) and optional plan editing, auto-growing input (Enter sends, Shift+Enter new line), stop button.
-- **Task list**: a collapsible strip above the input shows Claude's task list (pending / in progress / done, with a counter). The CLI's task tools are off in headless mode, so claude-deck enables them through `--tools` (see `docs/protocol.md` section 14).
-- **Attachments**: Ctrl+V pastes screenshots/images and copied files, dropping files on the window attaches images or inserts `@path`, and long pasted text (over 15 lines or 1500 characters) becomes a removable chip.
-- **Diff panel**: a "Cambios" button in the header toggles a right-hand panel with the working-tree changes against `HEAD` (changed and untracked files, per-file `+/-` counts, hunks with coloured lines). It refreshes when a turn ends or the active conversation changes.
-- **Worktree per conversation**: the "Aislar en worktree" checkbox (enabled when the folder is a git repo) starts each new conversation in its own `git worktree` under `.claude/worktrees/` on a `deck/...` branch. Removing the conversation deletes the worktree if it has no changes and keeps it otherwise.
-- **Bottom tabs** (collapsible):
-  - *Subagentes*: table of the subagents working right now (status, type, description, current activity, duration and tool count); a finished one stays listed for 3 s with a green/red dot and then disappears. Click a row to see its transcript.
-  - *Usage*: 5-hour and 7-day plan limits (from the CLI's `rate_limit_event`), per-session tokens/cost, day total, and the `/usage` output on demand.
-- **Shortcuts**: Ctrl+N new conversation, Esc stop the active turn, Ctrl+F focus the history filter. The taskbar flashes when a permission or a finished turn needs you while the window is unfocused.
+The goal is to look and behave like the Claude Code CLI in a native, fast desktop window.
 
-The UI is in Spanish.
+- **Terminal look**: the Git Bash console font (Lucida Console, read from Windows; IBM Plex Mono as fallback), tool calls as `● Tool(arg)` with a `⎿` summary (click to expand), `>` user prompts, an animated `✻ Verb… (12s · ↓ tokens · esc to interrupt)` line, a bordered prompt box with the mode / context-left status line, and a welcome box. Session state is one colour across sidebar, header chip and chat.
+- **Themes**: presets (Dark, Dark Soft, Light, Dark/Light daltonized) and an editor with a colour picker and hex field per token, applied live with a preview. Custom themes can be duplicated, renamed, deleted and reset; light themes switch code highlighting too.
+- **Menu (`☰`)**: new conversation, open folder, resume, model, effort, context, cost, export, settings (Ctrl+,), theme, help, about and quit.
+- **Settings** (like the CLI's `/config`): model, default permission mode, thinking, auto-compact, verbose, respect .gitignore, turn duration, notifications, language and output style, saved to `~/.claude/settings.json` (other keys and their order are kept; invalid JSON is never overwritten).
+- **Conversation view**: streaming markdown with syntax highlighting, collapsible thinking, inline diffs for Edit/MultiEdit/Write, image thumbnails, a compaction separator, inline permission cards, `AskUserQuestion` forms and plan approval with a choice of the next mode. Ctrl+O toggles the detailed transcript.
+- **Task list**: a collapsible strip above the input (Ctrl+T) shows Claude's task list. The CLI's task tools are off in headless mode, so claude-deck enables them through `--tools` (see `docs/protocol.md` section 14).
+- **Prompt**: Shift+Tab cycles default → accept edits → plan; ↑/↓ prompt history and Ctrl+R search; `@` fuzzy file picker; `!` runs a shell command (Git Bash) and passes its output to the next message; `#` saves a line to project or user memory; messages sent while Claude works are queued visibly (Esc brings them back); Ctrl+L clears the view.
+- **Native slash commands**: `/model`, `/clear` (`/new`), `/resume`, `/context`, `/cost`, `/export`, `/add-dir`, `/effort` and `/help`; other commands (`/compact`, `/init`, skills…) go to the CLI.
+- **Rewind**: Esc Esc with an empty prompt picks an earlier message and forks the conversation from just before it.
+- **Status line and notifications**: your `statusLine` command runs with the CLI's JSON input (ANSI colours supported); a Windows toast and a taskbar flash fire when a turn ends or needs permission while the window is unfocused.
+- **Sidebar**: conversations grouped as *Running*, *Pending* and *Finished*, plus the Claude Code history from `~/.claude/projects` grouped by day, with search, folder filter, a toggle for test sessions and resume.
+- **Diff panel**: the *Changes* button toggles a right-hand panel with the working-tree changes against `HEAD`, refreshed when a turn ends.
+- **Worktree per conversation**: *Isolate in worktree* (when the folder is a git repo) starts each new conversation in its own `git worktree` under `.claude/worktrees/` on a `deck/...` branch.
+- **Bottom tabs** (collapsible): *Subagents* (live subagents; click a row to see its transcript) and *Usage* (5-hour and 7-day plan limits, tokens/cost per session and per day, `/usage` on demand).
+- **Attachments**: Ctrl+V pastes images and copied files, drag and drop attaches images or inserts `@path`, and long pasted text becomes a removable chip.
+- **Windows integration**: the executable embeds the star icon, so pinned shortcuts and the Start menu show it.
+
+Other shortcuts: Ctrl+N new conversation, Esc stop the active turn, Ctrl+F focus the history filter.
+
+The UI is in English.
 
 ## Requirements
 
@@ -41,8 +49,9 @@ Each conversation is a long-lived `claude -p --input-format stream-json --output
 ## Limitations
 
 - Parts of the stream-json protocol (control requests, `rate_limit_event`) are not officially documented and may change with CLI updates.
-- Plan-limit percentages appear only after the CLI emits a `rate_limit_event`; use "Actualizar /usage" otherwise.
+- Plan-limit percentages appear only after the CLI emits a `rate_limit_event`; use *Refresh /usage* otherwise.
 - The day cost total lives in memory and undercounts the first turn of a resumed session.
+- Rewind and `/context` rely on undocumented CLI features (`--resume-session-at`, the `get_context_usage` control request).
 
 ## License
 
