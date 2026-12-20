@@ -17,6 +17,8 @@ use crate::state::{Item, NoteKind, Session, TodoItem, TodoStatus, TurnSummary};
 pub fn show(ui: &mut Ui, app: &mut DeckApp, actions: &mut Vec<Action>) {
     let verbose = app.state.verbose_transcript;
     ui.data_mut(|d| d.insert_temp(verbose_id(), verbose));
+    let show_turns = app.cli_opts.show_turn_duration;
+    ui.data_mut(|d| d.insert_temp(turn_summary_id(), show_turns));
     // The input panel must be declared before the central panel.
     if let Some(k) = app.active_key()
         && app.state.session(k).is_some()
@@ -260,6 +262,10 @@ pub fn render_items(
         });
         ui.add_space(4.0);
     }
+}
+
+fn turn_summary_id() -> egui::Id {
+    egui::Id::NULL.with("show_turn_summary")
 }
 
 fn verbose_id() -> egui::Id {
@@ -664,6 +670,13 @@ fn item_view(
             }
         },
         Item::TurnSummary(t) => {
+            // `showTurnDuration` = false in the CLI settings hides the summary.
+            if ui
+                .data(|d| d.get_temp::<bool>(turn_summary_id()))
+                .is_some_and(|show| !show)
+            {
+                return;
+            }
             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                 ui.label(RichText::new(turn_short(t)).small().color(muted_color()))
                     .on_hover_text(turn_text(t));

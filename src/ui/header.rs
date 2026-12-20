@@ -2,7 +2,7 @@
 
 use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Ui, vec2};
 
-use super::theme::{self, R_CHIP, accent, amber, line, muted_color, ok, red, surface, text};
+use super::theme::{self, R_CHIP, amber, line, muted_color, ok, red, surface, text};
 use super::{
     Action, DeckApp, FolderTarget, MODELS, MODES, Selected, model_label, short_dir, trunc,
 };
@@ -67,11 +67,7 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, actions: &mut Vec<Action>) {
         )
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.add(
-                    egui::Image::new(egui::include_image!("../../assets/icon.svg"))
-                        .fit_to_exact_size(vec2(22.0, 22.0)),
-                );
-                ui.label(theme::semibold("Claude").size(17.0).color(accent()));
+                super::menu::button(ui, app, actions);
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     // Diff panel toggle (rightmost)

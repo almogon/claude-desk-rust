@@ -113,6 +113,90 @@ pub struct Palette {
 pub struct CustomTheme {
     pub name: String,
     pub palette: Palette,
+    /// Preset this theme was derived from (target of "Reset"); `None` = Dark.
+    #[serde(default)]
+    pub base: Option<String>,
+}
+
+/// `#RRGGBB` / `#RRGGBBAA` text of a color (for display).
+pub fn color_hex(c: Color32) -> String {
+    hex_color::to_hex(c)
+}
+
+pub fn is_preset(name: &str) -> bool {
+    presets().iter().any(|(n, _)| *n == name)
+}
+
+fn name_taken(name: &str, custom: &[CustomTheme]) -> bool {
+    is_preset(name) || custom.iter().any(|c| c.name == name)
+}
+
+/// `want` if free, else `want 2`, `want 3`...
+pub fn unique_theme_name(want: &str, custom: &[CustomTheme]) -> String {
+    if !name_taken(want, custom) {
+        return want.to_owned();
+    }
+    (2..)
+        .map(|n| format!("{want} {n}"))
+        .find(|n| !name_taken(n, custom))
+        .expect("an unused suffix exists")
+}
+
+/// Adds a custom theme named after `hint` (made unique) with `palette`,
+/// derived from the theme `source`. Returns its name.
+pub fn add_custom(
+    custom: &mut Vec<CustomTheme>,
+    source: &str,
+    hint: &str,
+    palette: Palette,
+) -> String {
+    let base = match custom.iter().find(|c| c.name == source) {
+        Some(c) => c.base.clone(),
+        None => is_preset(source).then(|| source.to_owned()),
+    };
+    let name = unique_theme_name(hint, custom);
+    custom.push(CustomTheme {
+        name: name.clone(),
+        palette,
+        base,
+    });
+    name
+}
+
+/// Removes a custom theme; if it was the active one, the active theme becomes Dark.
+pub fn delete_custom(custom: &mut Vec<CustomTheme>, active: &mut String, name: &str) {
+    custom.retain(|c| c.name != name);
+    if active == name {
+        *active = DEFAULT_THEME.to_owned();
+    }
+}
+
+/// Renames a custom theme (keeping the active theme in sync). Returns the new
+/// name, or `None` if it is empty or already used by another theme.
+pub fn rename_custom(
+    custom: &mut [CustomTheme],
+    active: &mut String,
+    old: &str,
+    new: &str,
+) -> Option<String> {
+    let new = new.trim();
+    if new.is_empty() || (new != old && name_taken(new, custom)) {
+        return None;
+    }
+    let c = custom.iter_mut().find(|c| c.name == old)?;
+    c.name = new.to_owned();
+    if active == old {
+        *active = new.to_owned();
+    }
+    Some(new.to_owned())
+}
+
+/// Palette a custom theme goes back to on "Reset": its base preset, else Dark.
+pub fn reset_palette(c: &CustomTheme) -> Palette {
+    c.base
+        .as_deref()
+        .map(|b| resolve_theme(b, &[]))
+        .unwrap_or_else(Palette::dark_base)
 }
 
 const fn rgb(c: u32) -> Color32 {
@@ -243,7 +327,7 @@ pub fn palette() -> Palette {
 /// Replaces the current palette and re-applies the egui style.
 pub fn set_palette(ctx: &egui::Context, p: Palette) {
     *PALETTE.write().unwrap_or_else(|e| e.into_inner()) = p;
-    apply(ctx);
+    apply_style(ctx);
 }
 
 macro_rules! token_fns {
@@ -397,7 +481,12 @@ fn install_fonts(ctx: &egui::Context) {
 /// Installs fonts, visuals and text styles.
 pub fn apply(ctx: &egui::Context) {
     install_fonts(ctx);
+    apply_style(ctx);
+}
 
+/// Installs visuals and text styles from the current palette (no fonts, so it
+/// is cheap enough to run on every color edit).
+fn apply_style(ctx: &egui::Context) {
     let p = palette();
     let mut v = if p.dark {
         egui::Visuals::dark()
@@ -470,6 +559,54 @@ mod tests {
     }
 
     #[test]
+    fn custom_from_preset_gets_unique_names() {
+        let mut custom = Vec::new();
+        let a = add_custom(&mut custom, "Dark", "Dark (custom)", Palette::dark_base());
+        let b = add_custom(&mut custom, "Dark", "Dark (custom)", Palette::dark_base());
+        assert_eq!(a, "Dark (custom)");
+        assert_eq!(b, "Dark (custom) 2");
+        assert_eq!(custom[1].base.as_deref(), Some("Dark"));
+        // A copy of a custom theme keeps its base preset.
+        let c = add_custom(&mut custom, &a, "Copy", Palette::light_base());
+        assert_eq!(c, "Copy");
+        assert_eq!(custom[2].base.as_deref(), Some("Dark"));
+        // A preset name is never reused.
+        assert_eq!(unique_theme_name("Light", &custom), "Light 2");
+    }
+
+    #[test]
+    fn deleting_the_active_theme_falls_back_to_dark() {
+        let mut custom = Vec::new();
+        let n = add_custom(&mut custom, "Light", "Mine", Palette::light_base());
+        let mut active = n.clone();
+        delete_custom(&mut custom, &mut active, &n);
+        assert!(custom.is_empty());
+        assert_eq!(active, "Dark");
+        // Deleting another theme keeps the active one.
+        let n = add_custom(&mut custom, "Light", "Mine", Palette::light_base());
+        let mut active = "Light".to_owned();
+        delete_custom(&mut custom, &mut active, &n);
+        assert_eq!(active, "Light");
+    }
+
+    #[test]
+    fn rename_and_reset() {
+        let mut custom = Vec::new();
+        let n = add_custom(&mut custom, "Light", "Mine", Palette::dark_base());
+        let mut active = n.clone();
+        assert_eq!(rename_custom(&mut custom, &mut active, &n, "  "), None);
+        assert_eq!(rename_custom(&mut custom, &mut active, &n, "Dark"), None);
+        assert_eq!(
+            rename_custom(&mut custom, &mut active, &n, "Renamed").as_deref(),
+            Some("Renamed")
+        );
+        assert_eq!(active, "Renamed");
+        assert_eq!(reset_palette(&custom[0]), Palette::light_base());
+        custom[0].base = None;
+        assert_eq!(reset_palette(&custom[0]), Palette::dark_base());
+    }
+
+    #[test]
     fn invalid_hex_is_rejected() {
         assert!(hex_color::from_hex("141413").is_none());
         assert!(hex_color::from_hex("#12345").is_none());
@@ -485,10 +622,12 @@ mod tests {
             CustomTheme {
                 name: "Mine".into(),
                 palette: mine,
+                base: None,
             },
             CustomTheme {
                 name: "Dark".into(),
                 palette: mine,
+                base: None,
             },
         ];
         assert_eq!(resolve_theme("Mine", &custom), mine);

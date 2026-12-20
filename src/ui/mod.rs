@@ -8,9 +8,11 @@ pub mod diff;
 pub mod header;
 pub mod inline_diff;
 pub mod input;
+pub mod menu;
 pub mod native;
 pub mod permission;
 pub mod pickers;
+pub mod settings;
 pub mod sidebar;
 mod statusline;
 pub mod subagents;
@@ -227,6 +229,11 @@ pub enum Action {
     RefreshUsage,
     RefreshDiff,
     ToggleDiff,
+    /// Run a native command on the active session (menu entries).
+    Native(native::NativeCmd),
+    OpenSettings(settings::SettingsTab),
+    OpenAbout,
+    Quit,
 }
 
 /// Launch options of a CLI process beyond folder / resume.
@@ -319,6 +326,12 @@ pub struct DeckApp {
     /// thread whenever the folder changes.
     repo_cache: Option<(String, bool)>,
     repo_pending: Option<String>,
+    /// Options read from the CLI's settings file that the deck itself honors.
+    pub cli_opts: settings::CliOptions,
+    /// Open Settings window tab (not persisted).
+    pub settings_open: Option<settings::SettingsTab>,
+    settings_ui: settings::SettingsUi,
+    about_open: bool,
     ctx: egui::Context,
     events: Chan<SessionEvent>,
     notifier: Notifier,
@@ -348,6 +361,7 @@ impl DeckApp {
             &cc.egui_ctx,
             theme::resolve_theme(&settings.theme, &settings.custom_themes),
         );
+        theme::apply(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
         let repaint_ctx = ctx.clone();
         let notifier: Notifier = Arc::new(move || repaint_ctx.request_repaint());
@@ -384,6 +398,10 @@ impl DeckApp {
             diff_dirty: false,
             repo_cache: None,
             repo_pending: None,
+            cli_opts: settings::CliOptions::default(),
+            settings_open: None,
+            settings_ui: settings::SettingsUi::default(),
+            about_open: false,
             ctx,
             events: Chan::new(),
             notifier,
@@ -400,6 +418,7 @@ impl DeckApp {
             shell_chan: Chan::new(),
             status_chan: Chan::new(),
         };
+        app.load_cli_settings();
         app.refresh_history();
         app
     }
@@ -460,6 +479,7 @@ impl DeckApp {
                         ) | SessionStatus::Finished { .. }
                     )
                 )
+                && self.cli_opts.notifications
                 && !self.ctx.input(|i| i.focused)
             {
                 self.ctx
@@ -717,8 +737,10 @@ impl DeckApp {
         }
         self.file_cache.insert(cwd.to_owned(), None);
         let (tx, ctx, cwd) = (self.files_chan.tx.clone(), self.ctx.clone(), cwd.to_owned());
+        let respect = self.cli_opts.respect_gitignore;
         std::thread::spawn(move || {
-            let list = input_tools::build_file_index(std::path::Path::new(&cwd), 20_000);
+            let list =
+                input_tools::build_file_index_with(std::path::Path::new(&cwd), 20_000, respect);
             let _ = tx.send((cwd, list));
             ctx.request_repaint();
         });
@@ -913,6 +935,14 @@ impl DeckApp {
     pub fn perform(&mut self, action: Action) {
         match action {
             Action::NewConversation => self.new_conversation(),
+            Action::Native(cmd) => {
+                if let Some(k) = self.active_key() {
+                    self.run_native(k, cmd);
+                }
+            }
+            Action::OpenSettings(tab) => self.open_settings(tab),
+            Action::OpenAbout => self.about_open = true,
+            Action::Quit => self.ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Action::Select(k) => self.selected = Some(Selected::Session(k)),
             Action::OpenHistory(entry) => {
                 let tx = self.load_chan.tx.clone();
@@ -1185,6 +1215,9 @@ impl DeckApp {
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
             actions.push(Action::NewConversation);
         }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Comma)) {
+            actions.push(Action::OpenSettings(settings::SettingsTab::General));
+        }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
             ctx.memory_mut(|m| m.request_focus(sidebar::filter_id()));
         }
@@ -1282,6 +1315,8 @@ impl eframe::App for DeckApp {
         diff::show(ui, self, &mut actions);
         chat::show(ui, self, &mut actions);
         sidebar::confirm_delete(ui.ctx(), self, &mut actions);
+        settings::show(ui.ctx(), self);
+        menu::about_window(ui.ctx(), &mut self.about_open);
 
         // Ctrl+C with nothing to copy and an empty box: show the exit hint.
         let copied = ui.ctx().output(|o| {
