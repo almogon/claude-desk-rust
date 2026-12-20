@@ -192,17 +192,15 @@ impl DeckApp {
         extra_dirs: Vec<PathBuf>,
         effort: Option<String>,
         note: String,
-    ) {
-        let Some(s) = self.state.session(k) else {
-            return;
-        };
+    ) -> Option<SessionKey> {
+        let s = self.state.session(k)?;
         if matches!(s.status, SessionStatus::Running) {
             self.push_note(
                 k,
                 NoteKind::Error,
                 "Wait for the current turn to finish, or press Esc, and try again.",
             );
-            return;
+            return None;
         }
         let Some(id) = s.session_id.clone() else {
             self.push_note(
@@ -210,7 +208,7 @@ impl DeckApp {
                 NoteKind::Error,
                 "Send a message first: the conversation has no session yet.",
             );
-            return;
+            return None;
         };
         let (cwd, title, items) = (s.cwd.clone(), s.title.clone(), s.transcript.clone());
         let worktree = s.worktree.clone();
@@ -222,12 +220,17 @@ impl DeckApp {
             last_assistant_uuid: s.last_assistant_uuid.clone(),
             ..Launch::default()
         };
-        if let Some(new_key) =
-            self.spawn_session_with(cwd, Some((id, title, items)), worktree, launch)
-        {
-            self.remove_session(k);
-            self.push_note(new_key, NoteKind::Info, note);
-        }
+        let new_key = self.spawn_session_with(cwd, Some((id, title, items)), worktree, launch)?;
+        self.remove_session(k);
+        self.push_note(new_key, NoteKind::Info, note);
+        Some(new_key)
+    }
+
+    /// [`Self::restart_with`] keeping the folders and effort of the session.
+    pub(super) fn restart_with_current(&mut self, k: SessionKey, note: &str) -> Option<SessionKey> {
+        let s = self.state.session(k)?;
+        let (dirs, effort) = (s.extra_dirs.clone(), s.effort.clone());
+        self.restart_with(k, dirs, effort, note.to_owned())
     }
 
     // -- /clear and /new --------------------------------------------------

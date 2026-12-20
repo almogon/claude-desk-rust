@@ -317,101 +317,14 @@ pub fn load_session(path: &Path) -> std::io::Result<LoadedSession> {
             continue;
         }
         let at = parse_ts(&v).unwrap_or(fallback_ts);
-        let msg = v.get("message");
-        let blocks = parse_content(msg.and_then(|m| m.get("content")));
-
-        if ty == "assistant" {
-            if let Some(m) = msg
-                .and_then(|m| m.get("model"))
-                .and_then(Value::as_str)
-                .filter(|m| *m != "<synthetic>")
-            {
-                out.model = Some(m.to_owned());
-            }
-            for b in blocks {
-                match b {
-                    ContentBlock::Text(t) if !t.is_empty() => out.items.push(Item::AssistantText {
-                        text: t,
-                        finalized: true,
-                    }),
-                    ContentBlock::ToolUse { id, name, input } => out.items.push(Item::ToolUse {
-                        id,
-                        name,
-                        input,
-                        result: None,
-                    }),
-                    _ => {}
-                }
-            }
-        } else {
-            // Images / pasted texts of this message, shown as chips on its text.
-            let mut chips: Vec<AttachmentSummary> = Vec::new();
-            for b in blocks {
-                match b {
-                    ContentBlock::Unknown(v)
-                        if v.get("type").and_then(Value::as_str) == Some("image") =>
-                    {
-                        chips.push(AttachmentSummary {
-                            label: "Imagen".into(),
-                            thumb: None,
-                        });
-                    }
-                    ContentBlock::Text(t) => {
-                        let tt = t.trim();
-                        if tt.starts_with("<pasted_text>") {
-                            let lines = tt.lines().count().saturating_sub(2);
-                            chips.push(AttachmentSummary {
-                                label: format!("Pasted text · {lines} lines"),
-                                thumb: None,
-                            });
-                            continue;
-                        }
-                        if tt.is_empty() || tt.starts_with('<') {
-                            continue;
-                        }
-                        if tt.starts_with("[Request interrupted") {
-                            out.items.push(Item::Note {
-                                kind: NoteKind::Info,
-                                text: "Interrupted by the user.".into(),
-                                at,
-                            });
-                            continue;
-                        }
-                        if first_prompt.is_none() {
-                            first_prompt = Some(tt.to_owned());
-                        }
-                        out.items.push(Item::UserText {
-                            text: t.clone(),
-                            at,
-                            attachments: std::mem::take(&mut chips),
-                        });
-                    }
-                    ContentBlock::ToolResult {
-                        tool_use_id,
-                        content,
-                        is_error,
-                    } => {
-                        for it in out.items.iter_mut().rev() {
-                            if let Item::ToolUse { id, result, .. } = it
-                                && *id == tool_use_id
-                            {
-                                *result = Some((content.clone(), is_error));
-                                break;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            // Attachments with no text of their own still get a bubble.
-            if !chips.is_empty() {
-                out.items.push(Item::UserText {
-                    text: String::new(),
-                    at,
-                    attachments: chips,
-                });
-            }
-        }
+        push_line_items(
+            &v,
+            at,
+            false,
+            &mut out.items,
+            &mut first_prompt,
+            &mut out.model,
+        );
     }
 
     out.title = ai_title
@@ -419,4 +332,129 @@ pub fn load_session(path: &Path) -> std::io::Result<LoadedSession> {
         .map(|t| truncate_title(&t, HISTORY_TITLE_MAX))
         .unwrap_or_else(|| "(untitled)".to_owned());
     Ok(out)
+}
+
+/// True for a `user` / `assistant` line that belongs to the main conversation
+/// (not a sidechain or a meta line), i.e. one that [`push_line_items`] shows.
+pub fn is_conversation_line(v: &Value) -> bool {
+    matches!(
+        v.get("type").and_then(Value::as_str),
+        Some("user" | "assistant")
+    ) && v.get("isSidechain").and_then(Value::as_bool) != Some(true)
+        && v.get("isMeta").and_then(Value::as_bool) != Some(true)
+}
+
+/// Converts one `user` / `assistant` line of a session file into transcript
+/// items appended to `items` (tool results fill in the matching earlier
+/// `ToolUse`). `external` marks user messages written by another client.
+/// Lines that are not conversation lines are ignored.
+pub fn push_line_items(
+    v: &Value,
+    at: DateTime<Local>,
+    external: bool,
+    items: &mut Vec<Item>,
+    first_prompt: &mut Option<String>,
+    model: &mut Option<String>,
+) {
+    if !is_conversation_line(v) {
+        return;
+    }
+    let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
+    let msg = v.get("message");
+    let blocks = parse_content(msg.and_then(|m| m.get("content")));
+
+    if ty == "assistant" {
+        if let Some(m) = msg
+            .and_then(|m| m.get("model"))
+            .and_then(Value::as_str)
+            .filter(|m| *m != "<synthetic>")
+        {
+            *model = Some(m.to_owned());
+        }
+        for b in blocks {
+            match b {
+                ContentBlock::Text(t) if !t.is_empty() => items.push(Item::AssistantText {
+                    text: t,
+                    finalized: true,
+                }),
+                ContentBlock::ToolUse { id, name, input } => items.push(Item::ToolUse {
+                    id,
+                    name,
+                    input,
+                    result: None,
+                }),
+                _ => {}
+            }
+        }
+    } else {
+        // Images / pasted texts of this message, shown as chips on its text.
+        let mut chips: Vec<AttachmentSummary> = Vec::new();
+        for b in blocks {
+            match b {
+                ContentBlock::Unknown(v)
+                    if v.get("type").and_then(Value::as_str) == Some("image") =>
+                {
+                    chips.push(AttachmentSummary {
+                        label: "Imagen".into(),
+                        thumb: None,
+                    });
+                }
+                ContentBlock::Text(t) => {
+                    let tt = t.trim();
+                    if tt.starts_with("<pasted_text>") {
+                        let lines = tt.lines().count().saturating_sub(2);
+                        chips.push(AttachmentSummary {
+                            label: format!("Pasted text · {lines} lines"),
+                            thumb: None,
+                        });
+                        continue;
+                    }
+                    if tt.is_empty() || tt.starts_with('<') {
+                        continue;
+                    }
+                    if tt.starts_with("[Request interrupted") {
+                        items.push(Item::Note {
+                            kind: NoteKind::Info,
+                            text: "Interrupted by the user.".into(),
+                            at,
+                        });
+                        continue;
+                    }
+                    if first_prompt.is_none() {
+                        *first_prompt = Some(tt.to_owned());
+                    }
+                    items.push(Item::UserText {
+                        text: t.clone(),
+                        at,
+                        attachments: std::mem::take(&mut chips),
+                        external,
+                    });
+                }
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                } => {
+                    for it in items.iter_mut().rev() {
+                        if let Item::ToolUse { id, result, .. } = it
+                            && *id == tool_use_id
+                        {
+                            *result = Some((content.clone(), is_error));
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Attachments with no text of their own still get a bubble.
+        if !chips.is_empty() {
+            items.push(Item::UserText {
+                text: String::new(),
+                at,
+                attachments: chips,
+                external,
+            });
+        }
+    }
 }

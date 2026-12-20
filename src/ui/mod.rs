@@ -301,6 +301,8 @@ pub struct DeckApp {
     notified: HashMap<SessionKey, Option<std::time::Instant>>,
     /// `!` outputs waiting to be prepended to the next user message.
     pub pending_bash: HashMap<SessionKey, String>,
+    /// Watchers of the session files, to pick up turns written from a terminal.
+    watchers: HashMap<SessionKey, crate::terminal_sync::SessionWatcher>,
     /// Open `/model`, `/effort` or `/resume` picker.
     pub picker: Option<pickers::Picker>,
     /// Resume the history entry as soon as it finishes loading (`/resume`).
@@ -381,6 +383,7 @@ impl DeckApp {
             deny_reasons: HashMap::new(),
             queues: HashMap::new(),
             pending_bash: HashMap::new(),
+            watchers: HashMap::new(),
             notified: HashMap::new(),
             status_cfg: HashMap::new(),
             status_runs: HashMap::new(),
@@ -493,6 +496,7 @@ impl DeckApp {
             if exited {
                 self.handles.remove(&ev.session_key);
             }
+            self.ensure_watcher(ev.session_key);
         }
         while let Ok((cwd, list)) = self.prompts_chan.rx.try_recv() {
             self.prompt_cache.insert(cwd, Some(list));
@@ -746,6 +750,32 @@ impl DeckApp {
         });
     }
 
+    /// Starts watching the session file once the session id is known, and
+    /// stops when the process is gone.
+    fn ensure_watcher(&mut self, k: SessionKey) {
+        if !self.is_alive(k) {
+            self.watchers.remove(&k);
+            return;
+        }
+        if self.watchers.contains_key(&k) {
+            return;
+        }
+        let Some(id) = self.state.session(k).and_then(|s| s.session_id.clone()) else {
+            return;
+        };
+        let Some(dir) = history::default_projects_dir() else {
+            return;
+        };
+        let w = crate::terminal_sync::SessionWatcher::start(
+            k,
+            id,
+            dir,
+            self.events.tx.clone(),
+            self.notifier.clone(),
+        );
+        self.watchers.insert(k, w);
+    }
+
     /// Sends a message now (with any pending `!` output in front of it).
     fn send_now(&mut self, k: SessionKey, text: String, attachments: Vec<Attachment>) {
         let prefix = self.pending_bash.remove(&k).unwrap_or_default();
@@ -768,14 +798,49 @@ impl DeckApp {
         if !self.handles.contains_key(&k) {
             return false;
         }
-        if let Some(q) = self.queues.get_mut(&k)
-            && !q.is_empty()
-        {
-            let (text, atts) = q.remove(0);
-            self.send_now(k, text, atts);
-            return true;
+        if self.queues.get(&k).is_some_and(|q| !q.is_empty()) {
+            let k = self.resync_if_needed(k);
+            if let Some(q) = self.queues.get_mut(&k)
+                && !q.is_empty()
+            {
+                let (text, atts) = q.remove(0);
+                self.send_now(k, text, atts);
+                return true;
+            }
         }
         false
+    }
+
+    /// If a terminal wrote turns this idle process has not seen, restarts it
+    /// with `--resume` and returns the new key (the queue and pending `!`
+    /// output move along); otherwise returns `k`.
+    fn resync_if_needed(&mut self, k: SessionKey) -> SessionKey {
+        let needed = self.handles.contains_key(&k)
+            && self.state.session(k).is_some_and(|s| {
+                crate::terminal_sync::needs_resync(
+                    s.status == SessionStatus::Pending(PendingReason::AwaitingInput),
+                    s.external_pending,
+                    s.session_id.is_some(),
+                )
+            });
+        if !needed {
+            return k;
+        }
+        // remove_session drops these for the old key: carry them over.
+        let queue = self.queues.remove(&k);
+        let pending = self.pending_bash.remove(&k);
+        let new_key = self.restart_with_current(
+            k,
+            "Conversation reloaded: it had new messages from the terminal",
+        );
+        let target = new_key.unwrap_or(k);
+        if let Some(q) = queue {
+            self.queues.insert(target, q);
+        }
+        if let Some(p) = pending {
+            self.pending_bash.insert(target, p);
+        }
+        target
     }
 
     /// Desktop notification (on a thread) when a session finished or needs
@@ -1043,7 +1108,10 @@ impl DeckApp {
                 if (busy || queued) && self.handles.contains_key(&k) {
                     self.queues.entry(k).or_default().push((text, attachments));
                 } else {
-                    self.send_now(k, text, attachments);
+                    // A terminal wrote turns this process has not seen: restart
+                    // it with `--resume` first so the message has the context.
+                    let target = self.resync_if_needed(k);
+                    self.send_now(target, text, attachments);
                 }
             }
             Action::PickerChosen(i) => self.picker_chosen(i),

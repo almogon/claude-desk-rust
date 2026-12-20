@@ -383,6 +383,7 @@ fn exit_marks_finished_and_groups() {
         key,
         SessionEventKind::Exited {
             error: Some("boom".into()),
+            notice: None,
         },
     ));
     let g = st.grouped();
@@ -390,6 +391,49 @@ fn exit_marks_finished_and_groups() {
     assert!(
         matches!(&g.finished[0].status, SessionStatus::Finished { error: Some(e) } if e == "boom")
     );
+}
+
+#[test]
+fn clean_exit_still_leaves_a_note() {
+    let (mut st, key) = replay("simple", |_| None, noop);
+    st.apply(&ev(
+        key,
+        SessionEventKind::Exited {
+            error: None,
+            notice: Some(claude_deck::session::exit_notice(
+                Some(0),
+                &["last words".to_owned()],
+            )),
+        },
+    ));
+    let s = st.session(key).unwrap();
+    assert!(matches!(s.status, SessionStatus::Finished { error: None }));
+    assert!(s.transcript.iter().any(|i| matches!(i,
+        Item::Note { text, .. } if text.starts_with("Claude Code exited (code 0)")
+            && text.contains("last words"))));
+}
+
+#[test]
+fn external_lines_join_the_transcript_and_flag_a_resync() {
+    let (mut st, key) = replay("simple", |_| None, noop);
+    let before = st.session(key).unwrap().transcript.len();
+    assert!(!st.session(key).unwrap().external_pending);
+    let lines = vec![
+        serde_json::json!({"type":"user","entrypoint":"cli","uuid":"u1",
+            "message":{"role":"user","content":"typed in the terminal"}}),
+        serde_json::json!({"type":"assistant","entrypoint":"cli","uuid":"u2",
+            "message":{"role":"assistant","content":[{"type":"text","text":"answer"}]}}),
+        serde_json::json!({"type":"ai-title","entrypoint":"cli","aiTitle":"t"}),
+    ];
+    st.apply(&ev(key, SessionEventKind::External(lines)));
+    let s = st.session(key).unwrap();
+    assert_eq!(s.transcript.len(), before + 2);
+    assert!(s.external_pending);
+    assert!(s.external_recent(chrono::Local::now()));
+    assert!(matches!(&s.transcript[before],
+        Item::UserText { text, external: true, .. } if text == "typed in the terminal"));
+    assert!(matches!(&s.transcript[before + 1],
+        Item::AssistantText { text, .. } if text == "answer"));
 }
 
 #[test]
