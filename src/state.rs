@@ -850,6 +850,17 @@ impl Session {
         matches!(self.status, SessionStatus::Finished { .. })
     }
 
+    /// True only while a turn is actually in progress. A freshly spawned or
+    /// resumed process sits in `Starting` until the first message, and that
+    /// idle wait must not show the working indicator.
+    pub fn is_working(&self) -> bool {
+        match self.status {
+            SessionStatus::Running => true,
+            SessionStatus::Starting => self.outstanding_turns > 0,
+            _ => false,
+        }
+    }
+
     fn note(&mut self, kind: NoteKind, text: String, now: DateTime<Local>) {
         self.transcript.push(Item::Note {
             kind,

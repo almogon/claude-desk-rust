@@ -12,7 +12,7 @@ use super::{
     reading_column, short_dir, trunc,
 };
 use crate::session::SessionKey;
-use crate::state::{Item, NoteKind, Session, SessionStatus, TodoItem, TodoStatus, TurnSummary};
+use crate::state::{Item, NoteKind, Session, TodoItem, TodoStatus, TurnSummary};
 
 pub fn show(ui: &mut Ui, app: &mut DeckApp, actions: &mut Vec<Action>) {
     let verbose = app.state.verbose_transcript;
@@ -188,7 +188,7 @@ fn fmt_elapsed(secs: u64) -> String {
 /// Live row at the end of the transcript while Claude is working:
 /// `✻ Thinking… (12s · ↓ 1.2k tokens · esc to interrupt)`.
 fn working_line(ui: &mut Ui, s: &Session) {
-    if !matches!(s.status, SessionStatus::Starting | SessionStatus::Running) {
+    if !s.is_working() {
         return;
     }
     let secs = s.turn_started_at.map_or(0, |t| t.elapsed().as_secs());
@@ -698,7 +698,7 @@ fn turn_text(t: &TurnSummary) -> String {
 /// Collapsible task list (`TodoWrite`) shown just above the input box.
 fn todo_strip(ui: &mut Ui, s: &Session) {
     let todos = s.todos();
-    let running = matches!(s.status, SessionStatus::Starting | SessionStatus::Running);
+    let running = s.is_working();
     let done = todos
         .iter()
         .filter(|t| t.status == TodoStatus::Completed)
