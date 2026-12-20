@@ -218,6 +218,9 @@ impl DeckApp {
             extra_dirs,
             effort,
             mode: s.mode.clone(),
+            rewind_points: s.rewind_points.clone(),
+            last_assistant_uuid: s.last_assistant_uuid.clone(),
+            ..Launch::default()
         };
         if let Some(new_key) =
             self.spawn_session_with(cwd, Some((id, title, items)), worktree, launch)
@@ -239,6 +242,7 @@ impl DeckApp {
             extra_dirs: s.extra_dirs.clone(),
             effort: s.effort.clone(),
             mode: s.mode.clone(),
+            ..Launch::default()
         };
         if self
             .spawn_session_with(cwd, None, worktree, launch)
@@ -289,6 +293,99 @@ impl DeckApp {
         });
     }
 
+    // -- rewind (Esc Esc) -------------------------------------------------
+
+    /// Opens the picker with the user's previous messages, newest first.
+    pub(super) fn open_rewind_picker(&mut self, k: SessionKey) {
+        let Some(s) = self.state.session(k) else {
+            return;
+        };
+        let mut idxs: Vec<usize> = Vec::new();
+        let mut items: Vec<PickerItem> = Vec::new();
+        for (n, p) in s.rewind_points.iter().enumerate().rev() {
+            let Some(Item::UserText { text, .. }) = s.transcript.get(p.item_index) else {
+                continue;
+            };
+            let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+            items.push(PickerItem {
+                label: super::trunc(first.trim(), 80),
+                detail: if items.is_empty() {
+                    "(current)".into()
+                } else {
+                    String::new()
+                },
+                checked: false,
+            });
+            idxs.push(n);
+        }
+        if items.is_empty() {
+            self.push_note(k, NoteKind::Info, "Nothing to rewind to yet.");
+            return;
+        }
+        self.picker = Some(Picker {
+            key: k,
+            kind: PickerKind::Rewind(idxs),
+            title: "Rewind to before a message:".into(),
+            items,
+            selected: 0,
+        });
+    }
+
+    /// Relaunches the conversation forked just before the chosen message and
+    /// puts that message back in the input box.
+    fn rewind_to(&mut self, k: SessionKey, point: usize) {
+        let Some(s) = self.state.session(k) else {
+            return;
+        };
+        if matches!(s.status, SessionStatus::Running) {
+            return;
+        }
+        let Some(p) = s.rewind_points.get(point).cloned() else {
+            return;
+        };
+        let Some(Item::UserText { text, .. }) = s.transcript.get(p.item_index) else {
+            return;
+        };
+        let text = text.clone();
+        let kept: Vec<Item> = s.transcript[..p.item_index].to_vec();
+        let had_earlier_user = kept.iter().any(|i| matches!(i, Item::UserText { .. }));
+        let (cwd, title, worktree) = (s.cwd.clone(), s.title.clone(), s.worktree.clone());
+        let id = s.session_id.clone();
+        let mut launch = Launch {
+            extra_dirs: s.extra_dirs.clone(),
+            effort: s.effort.clone(),
+            mode: s.mode.clone(),
+            rewind_points: s.rewind_points[..point].to_vec(),
+            last_assistant_uuid: p.prev_uuid.clone(),
+            fork_at: p.prev_uuid.clone(),
+        };
+        let resume = match (&p.prev_uuid, id) {
+            (Some(_), Some(id)) => Some((id, title, kept)),
+            (None, _) if !had_earlier_user => {
+                // Before the very first message: a fresh conversation.
+                launch.fork_at = None;
+                None
+            }
+            _ => {
+                self.push_note(
+                    k,
+                    NoteKind::Error,
+                    "Cannot rewind to that message (no checkpoint for it).",
+                );
+                return;
+            }
+        };
+        if let Some(new_key) = self.spawn_session_with(cwd, resume, worktree, launch) {
+            self.remove_session(k);
+            self.drafts.entry(new_key).or_default().text = text;
+            self.push_note(
+                new_key,
+                NoteKind::Info,
+                "Rewound: edit the message and send it again.",
+            );
+        }
+    }
+
     // -- pickers ----------------------------------------------------------
 
     /// The user chose item `i` of the open picker.
@@ -302,6 +399,11 @@ impl DeckApp {
         match p.kind {
             PickerKind::Model => self.set_model_for(p.key, &item.label),
             PickerKind::Effort => self.set_effort(p.key, &item.label),
+            PickerKind::Rewind(points) => {
+                if let Some(n) = points.get(i) {
+                    self.rewind_to(p.key, *n);
+                }
+            }
             PickerKind::Resume(entries) => {
                 if let Some(e) = entries.get(i) {
                     self.auto_resume = true;

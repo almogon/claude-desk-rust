@@ -16,6 +16,8 @@ pub enum PickerKind {
     Effort,
     /// Items match these history entries.
     Resume(Vec<HistoryEntry>),
+    /// Items match these indexes of `Session::rewind_points`.
+    Rewind(Vec<usize>),
 }
 
 pub struct PickerItem {

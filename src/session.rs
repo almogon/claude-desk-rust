@@ -175,6 +175,9 @@ pub struct SessionConfig {
     pub extra_dirs: Vec<PathBuf>,
     /// Optional `--effort` level.
     pub effort: Option<String>,
+    /// With `resume`: fork the session at this message uuid (`--fork-session
+    /// --resume-session-at`), so the conversation continues from that point.
+    pub fork_at: Option<String>,
 }
 
 impl SessionConfig {
@@ -188,6 +191,7 @@ impl SessionConfig {
             claude_path: None,
             extra_dirs: Vec::new(),
             effort: None,
+            fork_at: None,
         }
     }
 
@@ -216,6 +220,13 @@ impl SessionConfig {
         if let Some(r) = &self.resume {
             a.push("--resume".into());
             a.push(r.clone());
+        }
+        if self.resume.is_some()
+            && let Some(u) = &self.fork_at
+        {
+            a.push("--fork-session".into());
+            a.push("--resume-session-at".into());
+            a.push(u.clone());
         }
         for d in &self.extra_dirs {
             a.push("--add-dir".into());

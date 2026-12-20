@@ -704,6 +704,8 @@ pub struct AssistantMessage {
     pub message_id: Option<String>,
     pub content: Vec<ContentBlock>,
     pub usage: Usage,
+    /// Event uuid (used by `--resume-session-at` to rewind).
+    pub uuid: Option<String>,
     pub session_id: Option<String>,
     /// Set for messages of a subagent: the `Agent` tool_use id.
     pub parent_tool_use_id: Option<String>,
@@ -716,6 +718,7 @@ impl AssistantMessage {
         AssistantMessage {
             model: msg.and_then(|m| get_str(m, "model")),
             message_id: msg.and_then(|m| get_str(m, "id")),
+            uuid: get_str(v, "uuid"),
             content: parse_content(msg.and_then(|m| m.get("content"))),
             usage: Usage::from_value(msg.and_then(|m| m.get("usage"))),
             session_id: get_str(v, "session_id"),

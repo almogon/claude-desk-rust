@@ -311,7 +311,13 @@ pub fn ctrl_c_id() -> egui::Id {
 }
 
 /// Line under the prompt box: permission mode hint (left), context left (right).
-fn status_line(ui: &mut Ui, mode: Option<&str>, ctx_left: Option<f64>, kind: InputKind) {
+fn status_line(
+    ui: &mut Ui,
+    mode: Option<&str>,
+    ctx_left: Option<f64>,
+    kind: InputKind,
+    custom: Option<&super::statusline::StatusRun>,
+) {
     let now = ui.input(|i| i.time);
     let ctrl_c = ui
         .data(|d| d.get_temp::<f64>(ctrl_c_id()))
@@ -351,6 +357,33 @@ fn status_line(ui: &mut Ui, mode: Option<&str>, ctx_left: Option<f64>, kind: Inp
             });
         }
     });
+    if let Some(run) = custom {
+        use egui::text::{LayoutJob, TextFormat};
+        let mut job = LayoutJob::default();
+        for sp in &run.spans {
+            let family = if sp.bold {
+                theme::semibold_family()
+            } else {
+                egui::FontFamily::Proportional
+            };
+            let color = sp
+                .color
+                .map_or(MUTED, |(r, g, b)| egui::Color32::from_rgb(r, g, b));
+            job.append(
+                &sp.text,
+                0.0,
+                TextFormat {
+                    font_id: egui::FontId::new(11.5, family),
+                    color,
+                    ..Default::default()
+                },
+            );
+        }
+        ui.horizontal(|ui| {
+            ui.add_space(run.padding as f32 * 6.0);
+            ui.add(egui::Label::new(job).truncate());
+        });
+    }
 }
 
 pub fn show(ui: &mut Ui, app: &mut DeckApp, key: SessionKey, actions: &mut Vec<Action>) {
@@ -363,6 +396,11 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, key: SessionKey, actions: &mut Vec<A
     let ctx_left = (s.last_context_tokens > 0)
         .then(|| context_left_percent(s.model.as_deref(), s.last_context_tokens));
     let alive = app.is_alive(key);
+    let custom = app
+        .status_runs
+        .get(&key)
+        .filter(|r| !r.spans.is_empty())
+        .cloned();
 
     egui::Panel::bottom("input_panel")
         .frame(
@@ -905,7 +943,7 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, key: SessionKey, actions: &mut Vec<A
                             }
                         });
                     });
-                status_line(ui, mode.as_deref(), ctx_left, kind);
+                status_line(ui, mode.as_deref(), ctx_left, kind, custom.as_ref());
             });
             if send && (!draft.text.trim().is_empty() || !draft.attachments.is_empty()) {
                 match kind {

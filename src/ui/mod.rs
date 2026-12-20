@@ -12,6 +12,7 @@ pub mod native;
 pub mod permission;
 pub mod pickers;
 pub mod sidebar;
+mod statusline;
 pub mod subagents;
 pub mod theme;
 pub mod usage;
@@ -229,6 +230,10 @@ struct Launch {
     effort: Option<String>,
     /// Permission mode; `None` = the default one from the settings.
     mode: Option<String>,
+    /// Fork the resumed session at this assistant message uuid (rewind).
+    fork_at: Option<String>,
+    rewind_points: Vec<crate::state::RewindPoint>,
+    last_assistant_uuid: Option<String>,
 }
 
 /// What a picked folder is applied to (besides becoming the default).
@@ -276,6 +281,11 @@ pub struct DeckApp {
     pub deny_reasons: HashMap<String, String>,
     /// Messages sent while a turn runs; held here and sent one per finished turn.
     pub queues: HashMap<SessionKey, Vec<(String, Vec<Attachment>)>>,
+    /// User `statusLine` per folder (`None` = not configured) and its last output per session.
+    status_cfg: HashMap<String, Option<crate::status_line::StatusLineCfg>>,
+    pub status_runs: HashMap<SessionKey, statusline::StatusRun>,
+    /// Turn (start time) each session last sent a desktop notification for.
+    notified: HashMap<SessionKey, Option<std::time::Instant>>,
     /// `!` outputs waiting to be prepended to the next user message.
     pub pending_bash: HashMap<SessionKey, String>,
     /// Open `/model`, `/effort` or `/resume` picker.
@@ -317,6 +327,7 @@ pub struct DeckApp {
     prompts_chan: Chan<(String, Vec<String>)>,
     files_chan: Chan<(String, Vec<String>)>,
     shell_chan: Chan<(SessionKey, String, ShellOutput)>,
+    status_chan: Chan<(SessionKey, Option<String>)>,
 }
 
 impl DeckApp {
@@ -347,6 +358,9 @@ impl DeckApp {
             deny_reasons: HashMap::new(),
             queues: HashMap::new(),
             pending_bash: HashMap::new(),
+            notified: HashMap::new(),
+            status_cfg: HashMap::new(),
+            status_runs: HashMap::new(),
             picker: None,
             auto_resume: false,
             prompt_cache: HashMap::new(),
@@ -375,6 +389,7 @@ impl DeckApp {
             prompts_chan: Chan::new(),
             files_chan: Chan::new(),
             shell_chan: Chan::new(),
+            status_chan: Chan::new(),
         };
         app.refresh_history();
         app
@@ -417,9 +432,7 @@ impl DeckApp {
             );
             let before = self.state.session(ev.session_key).map(|s| s.status.clone());
             self.state.apply(&ev);
-            if is_result {
-                self.flush_queue(ev.session_key);
-            }
+            let flushed = is_result && self.flush_queue(ev.session_key);
             if exited {
                 // Never lose a queued message: give it back to the input box.
                 self.restore_queue(ev.session_key);
@@ -429,11 +442,14 @@ impl DeckApp {
             }
             let after = self.state.session(ev.session_key).map(|s| s.status.clone());
             if before != after
+                && !flushed
                 && matches!(
                     after,
-                    Some(SessionStatus::Pending(
-                        PendingReason::Permission | PendingReason::AwaitingInput
-                    ))
+                    Some(
+                        SessionStatus::Pending(
+                            PendingReason::Permission | PendingReason::AwaitingInput
+                        ) | SessionStatus::Finished { .. }
+                    )
                 )
                 && !self.ctx.input(|i| i.focused)
             {
@@ -441,6 +457,9 @@ impl DeckApp {
                     .send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
                         egui::UserAttentionType::Informational,
                     ));
+                if let Some(st) = &after {
+                    self.toast(ev.session_key, st);
+                }
             }
             if exited {
                 self.handles.remove(&ev.session_key);
@@ -713,17 +732,49 @@ impl DeckApp {
         }
     }
 
-    /// A turn ended: send the oldest queued message, if any.
-    fn flush_queue(&mut self, k: SessionKey) {
+    /// A turn ended: send the oldest queued message, if any. Returns true if one was sent.
+    fn flush_queue(&mut self, k: SessionKey) -> bool {
         if !self.handles.contains_key(&k) {
-            return;
+            return false;
         }
         if let Some(q) = self.queues.get_mut(&k)
             && !q.is_empty()
         {
             let (text, atts) = q.remove(0);
             self.send_now(k, text, atts);
+            return true;
         }
+        false
+    }
+
+    /// Desktop notification (on a thread) when a session finished or needs
+    /// permission while the window is in the background; one per session and turn.
+    fn toast(&mut self, k: SessionKey, status: &SessionStatus) {
+        let Some(s) = self.state.session(k) else {
+            return;
+        };
+        let turn = s.turn_started_at;
+        if self.notified.get(&k) == Some(&turn) {
+            return;
+        }
+        let title = if s.title.is_empty() {
+            "Conversation"
+        } else {
+            s.title.as_str()
+        };
+        let what = if matches!(status, SessionStatus::Pending(PendingReason::Permission)) {
+            "needs your permission"
+        } else {
+            "finished"
+        };
+        let body = format!("{title}: {what}");
+        self.notified.insert(k, turn);
+        std::thread::spawn(move || {
+            let _ = notify_rust::Notification::new()
+                .summary("Claude Code")
+                .body(&body)
+                .show();
+        });
     }
 
     /// Moves queued messages back into the input box (joined by newlines).
@@ -795,12 +846,14 @@ impl DeckApp {
         // Refresh the caches that depend on the folder when a session opens.
         self.prompt_cache.remove(&cwd);
         self.file_cache.remove(&cwd);
+        self.forget_status_cfg(&cwd);
         let mode_name = launch.mode.as_deref().unwrap_or(&self.settings.mode);
         let mode = PermissionMode::parse(mode_name).unwrap_or(PermissionMode::Default);
         let mut cfg = SessionConfig::new(&cwd);
         cfg.permission_mode = mode;
         cfg.extra_dirs.clone_from(&launch.extra_dirs);
         cfg.effort.clone_from(&launch.effort);
+        cfg.fork_at.clone_from(&launch.fork_at);
         cfg.model = Some(self.settings.model.clone());
         let mut n = NewSession::new(key, cwd);
         n.model = Some(self.settings.model.clone());
@@ -808,6 +861,8 @@ impl DeckApp {
         n.worktree = worktree;
         n.extra_dirs = launch.extra_dirs;
         n.effort = launch.effort;
+        n.rewind_points = launch.rewind_points;
+        n.last_assistant_uuid = launch.last_assistant_uuid;
         if let Some((id, title, items)) = resume {
             cfg.resume = Some(id.clone());
             n.resume_session_id = Some(id);
@@ -839,6 +894,7 @@ impl DeckApp {
         self.drafts.remove(&key);
         self.queues.remove(&key);
         self.pending_bash.remove(&key);
+        self.drop_status_run(key);
         if self.active_key() == Some(key) {
             self.selected = None;
         }
@@ -1155,6 +1211,34 @@ impl DeckApp {
         {
             actions.push(Action::Interrupt(k));
         }
+        // Esc Esc (twice within 500 ms) with an empty box and no turn running: rewind.
+        // Priority: popups, then the queue and the interrupt above, then this.
+        if let Some(k) = self.active_key()
+            && self.is_alive(k)
+            && self.picker.is_none()
+            && !input::popup_open(ctx)
+            && self.queues.get(&k).is_none_or(Vec::is_empty)
+            && self
+                .drafts
+                .get(&k)
+                .is_none_or(|d| d.text.trim().is_empty() && d.attachments.is_empty())
+            && self.state.session(k).is_some_and(|s| {
+                !matches!(s.status, SessionStatus::Running | SessionStatus::Starting)
+                    && s.pending_permissions().next().is_none()
+            })
+            && ctx.input(|i| i.key_pressed(Key::Escape))
+        {
+            let now = ctx.input(|i| i.time);
+            let id = egui::Id::NULL.with("last_escape");
+            let last: Option<f64> = ctx.data(|d| d.get_temp(id));
+            if last.is_some_and(|t| now - t < 0.5) {
+                ctx.data_mut(|d| d.remove::<f64>(id));
+                ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+                self.open_rewind_picker(k);
+            } else {
+                ctx.data_mut(|d| d.insert_temp(id, now));
+            }
+        }
     }
 
     fn kill_all(&mut self) {
@@ -1173,6 +1257,8 @@ impl Drop for DeckApp {
 impl eframe::App for DeckApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain();
+        self.drain_status_lines();
+        self.tick_status_line();
         self.housekeeping();
         let mut actions: Vec<Action> = Vec::new();
         self.shortcuts(ui.ctx(), &mut actions);

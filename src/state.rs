@@ -378,6 +378,9 @@ pub struct NewSession {
     pub extra_dirs: Vec<std::path::PathBuf>,
     /// `--effort` level.
     pub effort: Option<String>,
+    /// Rewind points carried over from the previous process of this conversation.
+    pub rewind_points: Vec<RewindPoint>,
+    pub last_assistant_uuid: Option<String>,
 }
 
 impl NewSession {
@@ -394,6 +397,8 @@ impl NewSession {
             worktree: None,
             extra_dirs: Vec::new(),
             effort: None,
+            rewind_points: Vec::new(),
+            last_assistant_uuid: None,
         }
     }
 }
@@ -444,6 +449,12 @@ pub struct Session {
     pub effort: Option<String>,
     /// Request id of the pending `get_context_usage` control request.
     pub context_request: Option<String>,
+    /// Messages the conversation can be rewound to, oldest first.
+    pub rewind_points: Vec<RewindPoint>,
+    /// Uuid of the last main-thread assistant message.
+    pub last_assistant_uuid: Option<String>,
+    /// Version of the CLI (from `system/init`).
+    pub cli_version: Option<String>,
 }
 
 /// Transcript note for a `system/*` subtype that has no dedicated variant.
@@ -482,6 +493,15 @@ pub fn system_note(subtype: &str, raw: &Value) -> Option<(NoteKind, String)> {
         return Some((kind, text));
     }
     None
+}
+
+/// A user message the conversation can be rewound to (Esc Esc).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RewindPoint {
+    /// Index of the `UserText` in the transcript.
+    pub item_index: usize,
+    /// Uuid of the assistant message right before it (`None` for the very first message).
+    pub prev_uuid: Option<String>,
 }
 
 /// Context window in tokens: 1M for `[1m]` models, 200k otherwise.
@@ -717,6 +737,9 @@ impl Session {
             extra_dirs: n.extra_dirs,
             effort: n.effort,
             context_request: None,
+            rewind_points: n.rewind_points,
+            last_assistant_uuid: n.last_assistant_uuid,
+            cli_version: None,
         }
     }
 
@@ -950,6 +973,9 @@ impl Session {
                 if let Some(id) = &i.session_id {
                     self.session_id = Some(id.clone());
                 }
+                if i.claude_code_version.is_some() {
+                    self.cli_version.clone_from(&i.claude_code_version);
+                }
                 if let Some(m) = &i.permission_mode {
                     self.mode = Some(m.clone());
                 }
@@ -1179,6 +1205,9 @@ impl Session {
 
         if let Some(m) = &a.model {
             self.set_real_model(m);
+        }
+        if let Some(u) = &a.uuid {
+            self.last_assistant_uuid = Some(u.clone());
         }
         let u = &a.usage;
         let ctx = u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens;
@@ -1620,6 +1649,10 @@ impl AppState {
                         at: now,
                         attachments: attachments.clone(),
                     });
+                    s.rewind_points.push(RewindPoint {
+                        item_index: s.transcript.len() - 1,
+                        prev_uuid: s.last_assistant_uuid.clone(),
+                    });
                     s.outstanding_turns += 1;
                     s.turn_started_at = Some(std::time::Instant::now());
                     s.streamed_chars = 0;
@@ -1814,6 +1847,42 @@ mod context_tests {
         let simple = simple_context(Some("claude-x"), 100_000);
         assert_eq!(simple.max, 200_000);
         assert!((simple.percent_used() - 50.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn user_messages_become_rewind_points() {
+        use crate::session::{SessionEvent, SessionEventKind};
+        let mut st = AppState::new();
+        let key = SessionKey(7);
+        st.add_session(NewSession::new(key, "C:\\work"));
+        st.session_mut(key).unwrap().last_assistant_uuid = Some("u1".into());
+        st.apply(&SessionEvent {
+            session_key: key,
+            kind: SessionEventKind::UserSent {
+                text: "hi".into(),
+                attachments: Vec::new(),
+            },
+        });
+        let s = st.session(key).unwrap();
+        assert_eq!(
+            s.rewind_points,
+            vec![RewindPoint {
+                item_index: 0,
+                prev_uuid: Some("u1".into())
+            }]
+        );
+    }
+
+    #[test]
+    fn fork_flags_need_a_resume() {
+        let mut cfg = crate::session::SessionConfig::new("C:\\work");
+        cfg.fork_at = Some("abc".into());
+        assert!(!cfg.args().contains(&"--fork-session".to_owned()));
+        cfg.resume = Some("sid".into());
+        let a = cfg.args();
+        let i = a.iter().position(|x| x == "--resume-session-at").unwrap();
+        assert_eq!(a[i + 1], "abc");
+        assert!(a.contains(&"--fork-session".to_owned()));
     }
 
     #[test]

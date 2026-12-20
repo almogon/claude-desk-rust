@@ -328,10 +328,24 @@ fn read_capped(mut r: impl Read) -> Vec<u8> {
 
 /// Runs `cmd` in `cwd` with a timeout. Never panics; spawn errors go to `stderr`.
 pub fn run_shell(cwd: &Path, cmd: &str, timeout: Duration) -> ShellOutput {
+    run_shell_with_stdin(cwd, cmd, None, timeout)
+}
+
+/// Like [`run_shell`], feeding `stdin` to the command (e.g. the JSON of a statusLine).
+pub fn run_shell_with_stdin(
+    cwd: &Path,
+    cmd: &str,
+    stdin: Option<&str>,
+    timeout: Duration,
+) -> ShellOutput {
     let mut last_err = String::from("no shell available");
     for mut c in shell_commands(cmd) {
         c.current_dir(cwd)
-            .stdin(Stdio::null())
+            .stdin(if stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         #[cfg(windows)]
@@ -346,6 +360,13 @@ pub fn run_shell(cwd: &Path, cmd: &str, timeout: Duration) -> ShellOutput {
                 continue;
             }
         };
+        if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
+            let input = input.to_owned();
+            std::thread::spawn(move || {
+                use std::io::Write;
+                let _ = pipe.write_all(input.as_bytes());
+            });
+        }
         let (tx_o, rx_o) = channel();
         let (tx_e, rx_e) = channel();
         if let Some(o) = child.stdout.take() {

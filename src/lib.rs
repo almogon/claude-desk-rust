@@ -15,6 +15,7 @@ pub mod protocol;
 pub mod read_guard;
 pub mod session;
 pub mod state;
+pub mod status_line;
 pub mod tools;
 pub mod ui;
 
