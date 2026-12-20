@@ -117,6 +117,8 @@ pub enum Item {
         result: Option<(String, bool)>,
     },
     PermissionRequest(PermissionItem),
+    /// Output of the native `/context` command.
+    Context(ContextInfo),
     /// Local `!` shell command and its output (not part of the CLI transcript).
     Shell {
         command: String,
@@ -372,6 +374,10 @@ pub struct NewSession {
     pub transcript: Vec<Item>,
     /// Git worktree this conversation runs in (its path is `cwd`).
     pub worktree: Option<WorktreeInfo>,
+    /// Extra folders (`--add-dir`).
+    pub extra_dirs: Vec<std::path::PathBuf>,
+    /// `--effort` level.
+    pub effort: Option<String>,
 }
 
 impl NewSession {
@@ -386,6 +392,8 @@ impl NewSession {
             title: None,
             transcript: Vec::new(),
             worktree: None,
+            extra_dirs: Vec::new(),
+            effort: None,
         }
     }
 }
@@ -430,6 +438,12 @@ pub struct Session {
     pub last_context_tokens: u64,
     /// Ctrl+L: the view starts at this transcript index (nothing is deleted).
     pub view_start: usize,
+    /// Extra folders passed with `--add-dir` (kept across restarts).
+    pub extra_dirs: Vec<std::path::PathBuf>,
+    /// `--effort` level, if set.
+    pub effort: Option<String>,
+    /// Request id of the pending `get_context_usage` control request.
+    pub context_request: Option<String>,
 }
 
 /// Transcript note for a `system/*` subtype that has no dedicated variant.
@@ -470,16 +484,106 @@ pub fn system_note(subtype: &str, raw: &Value) -> Option<(NoteKind, String)> {
     None
 }
 
-/// Percentage of context left until auto-compact (92% of the window).
-/// The window is 1M tokens for `[1m]` models and 200k otherwise.
-pub fn context_left_percent(model: Option<&str>, used: u64) -> f64 {
-    let window = if model.is_some_and(|m| m.contains("[1m]")) {
-        1_000_000.0
+/// Context window in tokens: 1M for `[1m]` models, 200k otherwise.
+pub fn context_window(model: Option<&str>) -> u64 {
+    if model.is_some_and(|m| m.contains("[1m]")) {
+        1_000_000
     } else {
-        200_000.0
-    };
-    let threshold = window * 0.92;
+        200_000
+    }
+}
+
+/// Percentage of context left until auto-compact (92% of the window).
+pub fn context_left_percent(model: Option<&str>, used: u64) -> f64 {
+    let threshold = context_window(model) as f64 * 0.92;
     ((threshold - used as f64) / threshold * 100.0).max(0.0)
+}
+
+/// One slice of the context window (`system_prompt`, `messages`, ...).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContextCategory {
+    pub name: String,
+    pub tokens: u64,
+    /// `used`, `deferred`, `buffer` or `free`.
+    pub kind: String,
+}
+
+/// Result of `/context`: how full the context window is.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContextInfo {
+    pub model: Option<String>,
+    pub total: u64,
+    pub max: u64,
+    /// Empty when only the estimate from the last assistant message is known.
+    pub categories: Vec<ContextCategory>,
+    pub auto_threshold: Option<u64>,
+}
+
+impl ContextInfo {
+    /// Share of the window in use, `0.0..=100.0`.
+    pub fn percent_used(&self) -> f64 {
+        if self.max == 0 {
+            0.0
+        } else {
+            (self.total as f64 / self.max as f64 * 100.0).min(100.0)
+        }
+    }
+
+    /// Percentage left until auto-compact kicks in.
+    pub fn left_until_compact(&self) -> f64 {
+        let thr = self
+            .auto_threshold
+            .map_or(self.max as f64 * 0.92, |t| t as f64);
+        if thr <= 0.0 {
+            0.0
+        } else {
+            ((thr - self.total as f64) / thr * 100.0).max(0.0)
+        }
+    }
+}
+
+/// Estimate without the CLI breakdown (model window and last known usage).
+pub fn simple_context(model: Option<&str>, used: u64) -> ContextInfo {
+    ContextInfo {
+        model: model.map(str::to_owned),
+        total: used,
+        max: context_window(model),
+        categories: Vec::new(),
+        auto_threshold: None,
+    }
+}
+
+/// Parses the payload of a `get_context_usage` control response. Tolerant:
+/// only `totalTokens` and `maxTokens` are required.
+pub fn parse_context_usage(v: &Value) -> Option<ContextInfo> {
+    let total = v.get("totalTokens")?.as_u64()?;
+    let max = v.get("maxTokens")?.as_u64()?;
+    let categories = v
+        .get("categories")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|c| {
+                    Some(ContextCategory {
+                        name: c.get("name")?.as_str()?.to_owned(),
+                        tokens: c.get("tokens")?.as_u64()?,
+                        kind: c
+                            .get("kind")
+                            .and_then(Value::as_str)
+                            .unwrap_or("used")
+                            .to_owned(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(ContextInfo {
+        model: v.get("model").and_then(Value::as_str).map(str::to_owned),
+        total,
+        max,
+        categories,
+        auto_threshold: v.get("autoCompactThreshold").and_then(Value::as_u64),
+    })
 }
 
 const TITLE_MAX: usize = 60;
@@ -610,6 +714,9 @@ impl Session {
             streamed_chars: 0,
             last_context_tokens: 0,
             view_start: 0,
+            extra_dirs: n.extra_dirs,
+            effort: n.effort,
+            context_request: None,
         }
     }
 
@@ -933,6 +1040,18 @@ impl Session {
                 }
             }
             Incoming::ControlResponse(cr) => {
+                if self.context_request.as_deref() == Some(cr.request_id.as_str()) {
+                    self.context_request = None;
+                    let info = cr
+                        .ok
+                        .then(|| parse_context_usage(&cr.response))
+                        .flatten()
+                        .unwrap_or_else(|| {
+                            simple_context(self.model.as_deref(), self.last_context_tokens)
+                        });
+                    self.transcript.push(Item::Context(info));
+                    return;
+                }
                 let is_init = self.initialize_request.as_deref() == Some(cr.request_id.as_str());
                 if is_init {
                     self.initialize_request = None;
@@ -1517,6 +1636,9 @@ impl AppState {
                 SessionEventKind::InitializeRequested { request_id } => {
                     s.initialize_request = Some(request_id.clone());
                 }
+                SessionEventKind::ContextRequested { request_id } => {
+                    s.context_request = Some(request_id.clone());
+                }
                 SessionEventKind::ReadBlocked { reason, .. } => {
                     let r: String = reason.chars().take(200).collect();
                     let ell = if reason.chars().count() > 200 {
@@ -1679,6 +1801,20 @@ mod command_tests {
 mod context_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn context_usage_fixture_parses() {
+        let raw = include_str!("../tests/fixtures/get_context_usage.jsonl");
+        let v: Value = serde_json::from_str(raw).unwrap();
+        let info = parse_context_usage(&v["response"]["response"]).unwrap();
+        assert!(info.max >= info.total);
+        assert!(info.categories.iter().any(|c| c.kind == "free"));
+        assert!(info.left_until_compact() > 0.0);
+        assert!(parse_context_usage(&json!({"nope": 1})).is_none());
+        let simple = simple_context(Some("claude-x"), 100_000);
+        assert_eq!(simple.max, 200_000);
+        assert!((simple.percent_used() - 50.0).abs() < 1e-9);
+    }
 
     #[test]
     fn compact_boundary_becomes_a_note() {

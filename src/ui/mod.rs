@@ -3,11 +3,14 @@
 //! directly: they push [`Action`]s that `DeckApp` applies at the end of the frame.
 
 pub mod chat;
+mod commands;
 pub mod diff;
 pub mod header;
 pub mod inline_diff;
 pub mod input;
+pub mod native;
 pub mod permission;
+pub mod pickers;
 pub mod sidebar;
 pub mod subagents;
 pub mod theme;
@@ -201,6 +204,9 @@ pub enum Action {
     },
     SetModel(String),
     SetMode(String),
+    /// An item of the open picker was chosen / the picker was dismissed.
+    PickerChosen(usize),
+    PickerCancel,
     /// Run a `!` command locally in the session's folder.
     Shell(SessionKey, String),
     /// Save a `#` note to project (`true`) or user memory.
@@ -214,6 +220,15 @@ pub enum Action {
     RefreshUsage,
     RefreshDiff,
     ToggleDiff,
+}
+
+/// Launch options of a CLI process beyond folder / resume.
+#[derive(Debug, Clone, Default)]
+struct Launch {
+    extra_dirs: Vec<std::path::PathBuf>,
+    effort: Option<String>,
+    /// Permission mode; `None` = the default one from the settings.
+    mode: Option<String>,
 }
 
 /// What a picked folder is applied to (besides becoming the default).
@@ -263,6 +278,10 @@ pub struct DeckApp {
     pub queues: HashMap<SessionKey, Vec<(String, Vec<Attachment>)>>,
     /// `!` outputs waiting to be prepended to the next user message.
     pub pending_bash: HashMap<SessionKey, String>,
+    /// Open `/model`, `/effort` or `/resume` picker.
+    pub picker: Option<pickers::Picker>,
+    /// Resume the history entry as soon as it finishes loading (`/resume`).
+    auto_resume: bool,
     /// Past prompts per cwd (`None` while loading).
     pub prompt_cache: HashMap<String, Option<Vec<String>>>,
     /// File index per cwd (`None` while loading).
@@ -328,6 +347,8 @@ impl DeckApp {
             deny_reasons: HashMap::new(),
             queues: HashMap::new(),
             pending_bash: HashMap::new(),
+            picker: None,
+            auto_resume: false,
             prompt_cache: HashMap::new(),
             file_cache: HashMap::new(),
             usage_busy: false,
@@ -440,7 +461,12 @@ impl DeckApp {
         }
         while let Ok(r) = self.load_chan.rx.try_recv() {
             match r {
-                Ok(v) => self.selected = Some(Selected::History(Box::new(v))),
+                Ok(v) => {
+                    self.selected = Some(Selected::History(Box::new(v)));
+                    if std::mem::take(&mut self.auto_resume) {
+                        self.perform(Action::ResumeHistory);
+                    }
+                }
                 Err(e) => self.error = Some(e),
             }
         }
@@ -754,18 +780,34 @@ impl DeckApp {
         resume: Option<(String, String, Vec<Item>)>,
         worktree: Option<WorktreeInfo>,
     ) -> Option<SessionKey> {
+        self.spawn_session_with(cwd, resume, worktree, Launch::default())
+    }
+
+    /// [`Self::spawn_session`] with explicit launch options.
+    fn spawn_session_with(
+        &mut self,
+        cwd: String,
+        resume: Option<(String, String, Vec<Item>)>,
+        worktree: Option<WorktreeInfo>,
+        launch: Launch,
+    ) -> Option<SessionKey> {
         let key = SessionKey::new();
         // Refresh the caches that depend on the folder when a session opens.
         self.prompt_cache.remove(&cwd);
         self.file_cache.remove(&cwd);
-        let mode = PermissionMode::parse(&self.settings.mode).unwrap_or(PermissionMode::Default);
+        let mode_name = launch.mode.as_deref().unwrap_or(&self.settings.mode);
+        let mode = PermissionMode::parse(mode_name).unwrap_or(PermissionMode::Default);
         let mut cfg = SessionConfig::new(&cwd);
         cfg.permission_mode = mode;
+        cfg.extra_dirs.clone_from(&launch.extra_dirs);
+        cfg.effort.clone_from(&launch.effort);
         cfg.model = Some(self.settings.model.clone());
         let mut n = NewSession::new(key, cwd);
         n.model = Some(self.settings.model.clone());
         n.mode = Some(mode.as_str().to_owned());
         n.worktree = worktree;
+        n.extra_dirs = launch.extra_dirs;
+        n.effort = launch.effort;
         if let Some((id, title, items)) = resume {
             cfg.resume = Some(id.clone());
             n.resume_session_id = Some(id);
@@ -887,6 +929,13 @@ impl DeckApp {
                 }
             }
             Action::Send(k, text, attachments) => {
+                // Native commands run in the app, even while a turn is running.
+                if attachments.is_empty()
+                    && let Some(cmd) = native::parse_native_command(&text)
+                {
+                    self.run_native(k, cmd);
+                    return;
+                }
                 // While a turn runs the message waits here (so it can be taken
                 // back with Esc) and goes out when the turn ends.
                 let busy = self.state.session(k).is_some_and(|s| {
@@ -902,6 +951,8 @@ impl DeckApp {
                     self.send_now(k, text, attachments);
                 }
             }
+            Action::PickerChosen(i) => self.picker_chosen(i),
+            Action::PickerCancel => self.picker = None,
             Action::Shell(k, cmd) => {
                 let cwd = self.state.session(k).map(|s| s.cwd.clone());
                 if let Some(cwd) = cwd {

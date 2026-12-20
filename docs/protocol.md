@@ -254,3 +254,7 @@ Deny reply; allow is an empty `response` (`{}`):
 {"type":"control_response","response":{"subtype":"success","request_id":"<id>","response":{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"..."}}}}
 ```
 On deny the model gets a `tool_result` with `is_error:true` and content `PreToolUse:Read hook error: <reason>`; the tool does not run. The model may retry with other input (observed: `allow_large:true` in `Read` input), and each retry triggers a new callback. The tool call never reaches `can_use_tool`. claude-deck answers from the stdout reader task (`read_guard::check`), never waiting for the UI, and shows a `Lectura bloqueada: ...` note in the chat.
+
+## 16. `get_context_usage` control request (`/context`)
+
+Request: `{"type":"control_request","request_id":"r1","request":{"subtype":"get_context_usage"}}`. It works in `-p` stream-json mode and answers with a `control_response` whose `response` has: `categories` [{id,name,tokens,color,kind (`used`|`deferred`|`buffer`|`free`)}], `totalTokens`, `maxTokens`, `percentage`, `model`, `autoCompactThreshold`, `isAutoCompactEnabled`, plus `gridRows` (10x10 cells), `memoryFiles`, `mcpTools`, `agents`, `skills`, `messageBreakdown` (not used by the app). Fixture: `tests/fixtures/get_context_usage.jsonl` (only the fields the app reads).

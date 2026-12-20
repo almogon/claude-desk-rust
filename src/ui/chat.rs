@@ -344,7 +344,7 @@ fn diff_block(ui: &mut Ui, lines: &[inline_diff::DiffLine]) {
 }
 
 /// Main argument of a tool call, shown in parentheses after its name.
-fn tool_arg(name: &str, input: &serde_json::Value) -> String {
+pub(super) fn tool_arg(name: &str, input: &serde_json::Value) -> String {
     let text = |k: &str| input.get(k).and_then(|v| v.as_str());
     let key = match name {
         "Bash" | "PowerShell" => Some("command"),
@@ -606,6 +606,7 @@ fn item_view(
             });
         }
         Item::Thinking { text, .. } => thinking_view(ui, text),
+        Item::Context(info) => context_view(ui, info),
         Item::Shell {
             command,
             output,
@@ -819,4 +820,97 @@ pub fn tool_summary(name: &str, input: &serde_json::Value) -> String {
         }
     }
     String::new()
+}
+
+/// Color of a `/context` category by its position.
+fn context_color(kind: &str, idx: usize) -> egui::Color32 {
+    const PALETTE: [egui::Color32; 6] = [
+        theme::BLUE,
+        theme::PURPLE,
+        theme::AMBER,
+        ACCENT,
+        OK,
+        theme::TEAL,
+    ];
+    match kind {
+        "free" => theme::LINE,
+        "buffer" => MUTED,
+        _ => PALETTE[idx % PALETTE.len()],
+    }
+}
+
+/// `/context`: a 10x10 grid on the left, the numbers on the right.
+fn context_view(ui: &mut Ui, info: &crate::state::ContextInfo) {
+    use super::native::{context_grid, grid_categories};
+    use egui::text::{LayoutJob, TextFormat};
+    let cats = grid_categories(info);
+    let grid = context_grid(info);
+    ui.horizontal_top(|ui| {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for row in grid.chunks(10) {
+                let mut job = LayoutJob::default();
+                for cell in row {
+                    let kind = cats.get(cell.category).map_or("used", |c| c.2.as_str());
+                    job.append(
+                        &format!("{} ", cell.glyph),
+                        0.0,
+                        TextFormat {
+                            font_id: egui::FontId::monospace(13.0),
+                            color: context_color(kind, cell.category),
+                            ..Default::default()
+                        },
+                    );
+                }
+                ui.label(job);
+            }
+        });
+        ui.add_space(12.0);
+        ui.vertical(|ui| {
+            ui.label(theme::semibold("Context Usage"));
+            if let Some(m) = &info.model {
+                ui.label(RichText::new(m).color(MUTED));
+            }
+            ui.label(format!(
+                "{}/{}k tokens ({:.0}%)",
+                fmt_tokens_short_u64(info.total),
+                info.max / 1000,
+                info.percent_used()
+            ));
+            if info.categories.is_empty() {
+                ui.label(theme::muted("(estimate from the last message)"));
+            }
+            for (i, (name, tokens, kind)) in cats.iter().enumerate() {
+                if info.categories.is_empty() && kind == "free" {
+                    continue;
+                }
+                let glyph = match kind.as_str() {
+                    "free" => "⛶",
+                    "buffer" => "⛝",
+                    _ => "⛁",
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "{glyph} {name}: {} tokens ({:.1}%)",
+                        fmt_tokens_short_u64(*tokens),
+                        *tokens as f64 / info.max.max(1) as f64 * 100.0
+                    ))
+                    .small()
+                    .color(context_color(kind, i)),
+                );
+            }
+            ui.label(
+                RichText::new(format!(
+                    "Context left until auto-compact: {:.0}%",
+                    info.left_until_compact()
+                ))
+                .color(MUTED),
+            );
+        });
+    });
+}
+
+/// `1234` -> `1.2k` (for `u64` token counts).
+fn fmt_tokens_short_u64(n: u64) -> String {
+    fmt_tokens_short(n as usize)
 }

@@ -11,7 +11,7 @@ use egui::text_selection::CCursorRange;
 use egui::{Event, Frame, Key, Margin, Modifiers, RichText, ScrollArea, Stroke, TextEdit, Ui};
 
 use super::theme::{self, ACCENT, BG, LINE, MUTED, R_CARD, RAISED, RED, SURFACE};
-use super::{Action, DeckApp, reading_column, trunc};
+use super::{Action, DeckApp, native, pickers, reading_column, trunc};
 use crate::input_tools::{PromptHistory, apply_mention, mention_query, next_mode, rank_files};
 use crate::protocol::{Attachment, SlashCommand};
 use crate::session::SessionKey;
@@ -442,10 +442,14 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, key: SessionKey, actions: &mut Vec<A
                 app.state
                     .session(key)
                     .map(|s| {
-                        filter_commands(&s.commands, &text_now[1..], POPUP_MAX)
-                            .into_iter()
-                            .cloned()
-                            .collect()
+                        filter_commands(
+                            &native::merge_commands(&native::native_slash_commands(), &s.commands),
+                            &text_now[1..],
+                            POPUP_MAX,
+                        )
+                        .into_iter()
+                        .cloned()
+                        .collect()
                     })
                     .unwrap_or_default()
             } else {
@@ -608,9 +612,21 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, key: SessionKey, actions: &mut Vec<A
                     if i.consume_key(Modifiers::NONE, Key::Escape) {
                         save_cancel = true;
                     }
+                    super::pickers::swallow_digit_text(i);
                 });
             }
             let save_open = draft.save.is_some();
+
+            // `/model`, `/effort`, `/resume` pickers.
+            let mut picker_open = false;
+            if let Some(p) = app.picker.as_mut().filter(|p| p.key == key) {
+                picker_open = true;
+                match pickers::show(ui, p) {
+                    pickers::Outcome::Chosen(i) => actions.push(Action::PickerChosen(i)),
+                    pickers::Outcome::Cancel => actions.push(Action::PickerCancel),
+                    pickers::Outcome::None => {}
+                }
+            }
 
             // Shift+Tab cycles the permission mode.
             if focused
@@ -618,6 +634,7 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, key: SessionKey, actions: &mut Vec<A
                 && !mention_visible
                 && !search_open
                 && !save_open
+                && !picker_open
                 && !pending_perm
                 && ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Tab))
             {
@@ -628,7 +645,13 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, key: SessionKey, actions: &mut Vec<A
             }
 
             // Up / Down walk the prompt history.
-            if focused && !popup_visible && !mention_visible && !search_open && !save_open {
+            if focused
+                && !popup_visible
+                && !mention_visible
+                && !search_open
+                && !save_open
+                && !picker_open
+            {
                 let c = cursor_idx.unwrap_or_else(|| text_now.chars().count());
                 let first_line = !text_now.chars().take(c).any(|ch| ch == '\n');
                 let last_line = !text_now.chars().skip(c).any(|ch| ch == '\n');
@@ -663,6 +686,7 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, key: SessionKey, actions: &mut Vec<A
                 && !mention_visible
                 && !search_open
                 && !save_open
+                && !picker_open
                 && ui.input_mut(|i| {
                     !i.modifiers.shift && i.consume_key(Modifiers::NONE, Key::Enter)
                 });
@@ -792,8 +816,11 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, key: SessionKey, actions: &mut Vec<A
                 pstate.selected = 0;
                 pstate.dismissed = false;
             }
-            let open =
-                (popup_visible && !pstate.dismissed) || mention_visible || search_open || save_open;
+            let open = (popup_visible && !pstate.dismissed)
+                || mention_visible
+                || search_open
+                || save_open
+                || picker_open;
             ui.data_mut(|d| {
                 d.insert_temp(popup_id, pstate);
                 d.insert_temp(popup_open_id(), open);
@@ -937,7 +964,7 @@ fn prompt_entries(
 }
 
 /// Framed popup above the prompt box; returns its rect.
-fn popup_frame(ui: &mut Ui, add: impl FnOnce(&mut Ui)) -> Option<egui::Rect> {
+pub(super) fn popup_frame(ui: &mut Ui, add: impl FnOnce(&mut Ui)) -> Option<egui::Rect> {
     reading_column(ui, |ui| {
         let r = Frame::new()
             .fill(SURFACE)
@@ -954,7 +981,7 @@ fn popup_frame(ui: &mut Ui, add: impl FnOnce(&mut Ui)) -> Option<egui::Rect> {
 }
 
 /// One-line popup row; returns true if clicked.
-fn plain_row(ui: &mut Ui, text: &str, selected: bool, id: egui::Id) -> bool {
+pub(super) fn plain_row(ui: &mut Ui, text: &str, selected: bool, id: egui::Id) -> bool {
     let fill = if selected {
         ACCENT.gamma_multiply(0.2)
     } else {
