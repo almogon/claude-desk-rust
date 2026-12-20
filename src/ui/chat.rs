@@ -76,6 +76,11 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, actions: &mut Vec<Action>) {
                                 );
                             }
                             ui.add_space(12.0);
+                            scroll_to_end_on_open(
+                                ui,
+                                ("chat_opened", key.0),
+                                !s.transcript.is_empty(),
+                            );
                         });
                     });
             }
@@ -90,7 +95,7 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, actions: &mut Vec<Action>) {
                             "· {}",
                             h.entry.modified.format("%d/%m/%Y %H:%M")
                         )));
-                        ui.label(theme::muted("· solo lectura"));
+                        ui.label(theme::muted("· read-only"));
                     });
                     ui.add_space(4.0);
                     let btn = egui::Button::new(RichText::new("Resume conversation").color(bg()))
@@ -117,12 +122,43 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, actions: &mut Vec<Action>) {
                                 actions,
                             );
                             ui.add_space(12.0);
+                            scroll_to_end_on_open(
+                                ui,
+                                ("history_opened", h.entry.session_id.clone()),
+                                !h.loaded.items.is_empty(),
+                            );
                         });
                     });
             }
             _ => welcome(ui, actions),
         }
     });
+}
+
+/// Frames during which a freshly shown transcript is pinned to its end. More
+/// than one, because markdown, code blocks and images can change height on
+/// the frames after the first layout.
+const OPEN_SCROLL_FRAMES: u8 = 3;
+
+/// Call at the end of a scroll area's content: the first frames after a
+/// transcript (with content) is shown, scrolls to its end, so opening or
+/// resuming a conversation lands on the latest message like the CLI. After
+/// that, `stick_to_bottom` and the user's own scrolling take over.
+fn scroll_to_end_on_open(
+    ui: &mut Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    has_content: bool,
+) {
+    if !has_content {
+        return;
+    }
+    let id = ui.make_persistent_id(id);
+    let done: u8 = ui.data(|d| d.get_temp(id)).unwrap_or(0);
+    if done < OPEN_SCROLL_FRAMES {
+        ui.scroll_to_cursor(Some(Align::BOTTOM));
+        ui.data_mut(|d| d.insert_temp(id, done + 1));
+        ui.ctx().request_repaint();
+    }
 }
 
 fn welcome(ui: &mut Ui, actions: &mut Vec<Action>) {
