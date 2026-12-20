@@ -31,3 +31,7 @@ which = "6"
 
 [dev-dependencies]
 tempfile = "3"
+
+[build-dependencies]
+ico = "0.4"
+winresource = "0.1"

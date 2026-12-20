@@ -1356,47 +1356,8 @@ impl eframe::App for DeckApp {
 /// Rasterizes the 8-point star into a window icon (no external assets needed).
 pub fn window_icon() -> egui::IconData {
     const N: u32 = 64;
-    const SS: u32 = 4;
-    let (outer, inner, c) = (30.0_f32, 8.5_f32, 32.0_f32);
-    let poly: Vec<(f32, f32)> = (0..16)
-        .map(|i| {
-            let a = std::f32::consts::TAU * i as f32 / 16.0 - std::f32::consts::FRAC_PI_2;
-            let r = if i % 2 == 0 { outer } else { inner };
-            (c + r * a.cos(), c + r * a.sin())
-        })
-        .collect();
-    let inside = |x: f32, y: f32| {
-        let mut hit = false;
-        let mut j = poly.len() - 1;
-        for i in 0..poly.len() {
-            let (xi, yi) = poly[i];
-            let (xj, yj) = poly[j];
-            if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
-                hit = !hit;
-            }
-            j = i;
-        }
-        hit
-    };
-    let mut rgba = Vec::with_capacity((N * N * 4) as usize);
-    for py in 0..N {
-        for px in 0..N {
-            let mut cnt = 0;
-            for sy in 0..SS {
-                for sx in 0..SS {
-                    let x = px as f32 + (sx as f32 + 0.5) / SS as f32;
-                    let y = py as f32 + (sy as f32 + 0.5) / SS as f32;
-                    if inside(x, y) {
-                        cnt += 1;
-                    }
-                }
-            }
-            let a = (cnt * 255 / (SS * SS)) as u8;
-            rgba.extend_from_slice(&[0xD9, 0x77, 0x57, a]);
-        }
-    }
     egui::IconData {
-        rgba,
+        rgba: crate::star_icon::rasterize(N),
         width: N,
         height: N,
     }
