@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::git::{self, FileDiff, WorktreeInfo};
 use crate::history::{self, HistoryEntry, LoadedSession};
+use crate::input_tools::{self, ShellOutput};
 use crate::protocol::{Attachment, Incoming, PermissionDecision, PermissionMode};
 use crate::session::{
     Notifier, SessionConfig, SessionEvent, SessionEventKind, SessionHandle, SessionKey,
@@ -200,6 +201,14 @@ pub enum Action {
     },
     SetModel(String),
     SetMode(String),
+    /// Run a `!` command locally in the session's folder.
+    Shell(SessionKey, String),
+    /// Save a `#` note to project (`true`) or user memory.
+    SaveMemory {
+        key: SessionKey,
+        project: bool,
+        text: String,
+    },
     PickFolder(FolderTarget),
     RefreshHistory,
     RefreshUsage,
@@ -250,6 +259,14 @@ pub struct DeckApp {
     pub shared_md: CommonMarkCache,
     pub drafts: HashMap<SessionKey, input::Draft>,
     pub deny_reasons: HashMap<String, String>,
+    /// Messages sent while a turn runs; held here and sent one per finished turn.
+    pub queues: HashMap<SessionKey, Vec<(String, Vec<Attachment>)>>,
+    /// `!` outputs waiting to be prepended to the next user message.
+    pub pending_bash: HashMap<SessionKey, String>,
+    /// Past prompts per cwd (`None` while loading).
+    pub prompt_cache: HashMap<String, Option<Vec<String>>>,
+    /// File index per cwd (`None` while loading).
+    pub file_cache: HashMap<String, Option<Vec<String>>>,
     pub usage_busy: bool,
     pub usage_error: Option<String>,
     /// Transient error shown under the header.
@@ -278,6 +295,9 @@ pub struct DeckApp {
     repo_chan: Chan<(String, bool)>,
     worktree_chan: Chan<Result<WorktreeInfo, String>>,
     notice_chan: Chan<String>,
+    prompts_chan: Chan<(String, Vec<String>)>,
+    files_chan: Chan<(String, Vec<String>)>,
+    shell_chan: Chan<(SessionKey, String, ShellOutput)>,
 }
 
 impl DeckApp {
@@ -306,6 +326,10 @@ impl DeckApp {
             shared_md: CommonMarkCache::default(),
             drafts: HashMap::new(),
             deny_reasons: HashMap::new(),
+            queues: HashMap::new(),
+            pending_bash: HashMap::new(),
+            prompt_cache: HashMap::new(),
+            file_cache: HashMap::new(),
             usage_busy: false,
             usage_error: None,
             error: None,
@@ -327,6 +351,9 @@ impl DeckApp {
             repo_chan: Chan::new(),
             worktree_chan: Chan::new(),
             notice_chan: Chan::new(),
+            prompts_chan: Chan::new(),
+            files_chan: Chan::new(),
+            shell_chan: Chan::new(),
         };
         app.refresh_history();
         app
@@ -369,6 +396,13 @@ impl DeckApp {
             );
             let before = self.state.session(ev.session_key).map(|s| s.status.clone());
             self.state.apply(&ev);
+            if is_result {
+                self.flush_queue(ev.session_key);
+            }
+            if exited {
+                // Never lose a queued message: give it back to the input box.
+                self.restore_queue(ev.session_key);
+            }
             if is_result && self.settings.diff_open && self.active_key() == Some(ev.session_key) {
                 self.refresh_diff();
             }
@@ -390,6 +424,15 @@ impl DeckApp {
             if exited {
                 self.handles.remove(&ev.session_key);
             }
+        }
+        while let Ok((cwd, list)) = self.prompts_chan.rx.try_recv() {
+            self.prompt_cache.insert(cwd, Some(list));
+        }
+        while let Ok((cwd, list)) = self.files_chan.rx.try_recv() {
+            self.file_cache.insert(cwd, Some(list));
+        }
+        while let Ok((key, command, out)) = self.shell_chan.rx.try_recv() {
+            self.add_shell_output(key, command, &out);
         }
         while let Ok(list) = self.history_chan.rx.try_recv() {
             self.history = list;
@@ -593,6 +636,117 @@ impl DeckApp {
         });
     }
 
+    /// Starts loading the user's past prompts for `cwd` (once per cwd).
+    pub fn request_prompts(&mut self, cwd: &str) {
+        if self.prompt_cache.contains_key(cwd) {
+            return;
+        }
+        self.prompt_cache.insert(cwd.to_owned(), None);
+        let (tx, ctx, cwd) = (
+            self.prompts_chan.tx.clone(),
+            self.ctx.clone(),
+            cwd.to_owned(),
+        );
+        std::thread::spawn(move || {
+            let list = history::default_projects_dir()
+                .map(|d| history::load_user_prompts(&d, &cwd, 30))
+                .unwrap_or_default();
+            let _ = tx.send((cwd, list));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Starts indexing the files of `cwd` (once per cwd; reset when a session opens).
+    pub fn request_files(&mut self, cwd: &str) {
+        if self.file_cache.contains_key(cwd) {
+            return;
+        }
+        self.file_cache.insert(cwd.to_owned(), None);
+        let (tx, ctx, cwd) = (self.files_chan.tx.clone(), self.ctx.clone(), cwd.to_owned());
+        std::thread::spawn(move || {
+            let list = input_tools::build_file_index(std::path::Path::new(&cwd), 20_000);
+            let _ = tx.send((cwd, list));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Sends a message now (with any pending `!` output in front of it).
+    fn send_now(&mut self, k: SessionKey, text: String, attachments: Vec<Attachment>) {
+        let prefix = self.pending_bash.remove(&k).unwrap_or_default();
+        if let Some(h) = self.handles.get(&k) {
+            let r = if !prefix.is_empty() {
+                h.send_user_message_prefixed(&prefix, &text, &attachments)
+            } else if attachments.is_empty() {
+                h.send_user_message(&text)
+            } else {
+                h.send_user_message_blocks(&text, &attachments)
+            };
+            if let Err(e) = r {
+                self.error = Some(e.to_string());
+            }
+        }
+    }
+
+    /// A turn ended: send the oldest queued message, if any.
+    fn flush_queue(&mut self, k: SessionKey) {
+        if !self.handles.contains_key(&k) {
+            return;
+        }
+        if let Some(q) = self.queues.get_mut(&k)
+            && !q.is_empty()
+        {
+            let (text, atts) = q.remove(0);
+            self.send_now(k, text, atts);
+        }
+    }
+
+    /// Moves queued messages back into the input box (joined by newlines).
+    pub fn restore_queue(&mut self, k: SessionKey) {
+        let Some(q) = self.queues.remove(&k).filter(|q| !q.is_empty()) else {
+            return;
+        };
+        let d = self.drafts.entry(k).or_default();
+        let mut parts: Vec<String> = Vec::new();
+        if !d.text.trim().is_empty() {
+            parts.push(d.text.clone());
+        }
+        for (t, atts) in q {
+            parts.push(t);
+            d.attachments.extend(atts);
+        }
+        d.text = parts.join("\n");
+    }
+
+    fn add_shell_output(&mut self, key: SessionKey, command: String, out: &ShellOutput) {
+        let mut text = out.stdout.trim_end().to_owned();
+        let err = out.stderr.trim_end();
+        if !err.is_empty() {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(err);
+        }
+        if out.timed_out {
+            text.push_str("\n(timed out after 120 s)");
+        }
+        let failed = out.timed_out || out.code != Some(0);
+        self.pending_bash
+            .entry(key)
+            .or_default()
+            .push_str(&input_tools::bash_input_block(
+                &command,
+                &out.stdout,
+                &out.stderr,
+            ));
+        if let Some(s) = self.state.session_mut(key) {
+            s.transcript.push(Item::Shell {
+                command,
+                output: text,
+                failed,
+            });
+        }
+    }
+
     /// Starts a new CLI process and registers it. Returns the new key.
     fn spawn_session(
         &mut self,
@@ -601,6 +755,9 @@ impl DeckApp {
         worktree: Option<WorktreeInfo>,
     ) -> Option<SessionKey> {
         let key = SessionKey::new();
+        // Refresh the caches that depend on the folder when a session opens.
+        self.prompt_cache.remove(&cwd);
+        self.file_cache.remove(&cwd);
         let mode = PermissionMode::parse(&self.settings.mode).unwrap_or(PermissionMode::Default);
         let mut cfg = SessionConfig::new(&cwd);
         cfg.permission_mode = mode;
@@ -638,6 +795,8 @@ impl DeckApp {
         self.state.remove_session(key);
         self.md.remove(&key);
         self.drafts.remove(&key);
+        self.queues.remove(&key);
+        self.pending_bash.remove(&key);
         if self.active_key() == Some(key) {
             self.selected = None;
         }
@@ -728,15 +887,71 @@ impl DeckApp {
                 }
             }
             Action::Send(k, text, attachments) => {
-                if let Some(h) = self.handles.get(&k) {
-                    let r = if attachments.is_empty() {
-                        h.send_user_message(&text)
-                    } else {
-                        h.send_user_message_blocks(&text, &attachments)
-                    };
-                    if let Err(e) = r {
-                        self.error = Some(e.to_string());
-                    }
+                // While a turn runs the message waits here (so it can be taken
+                // back with Esc) and goes out when the turn ends.
+                let busy = self.state.session(k).is_some_and(|s| {
+                    matches!(
+                        s.status,
+                        SessionStatus::Running | SessionStatus::Pending(PendingReason::Permission)
+                    )
+                });
+                let queued = self.queues.get(&k).is_some_and(|q| !q.is_empty());
+                if (busy || queued) && self.handles.contains_key(&k) {
+                    self.queues.entry(k).or_default().push((text, attachments));
+                } else {
+                    self.send_now(k, text, attachments);
+                }
+            }
+            Action::Shell(k, cmd) => {
+                let cwd = self.state.session(k).map(|s| s.cwd.clone());
+                if let Some(cwd) = cwd {
+                    let (tx, ctx) = (self.shell_chan.tx.clone(), self.ctx.clone());
+                    std::thread::spawn(move || {
+                        let out = input_tools::run_shell(
+                            std::path::Path::new(&cwd),
+                            &cmd,
+                            std::time::Duration::from_secs(120),
+                        );
+                        let _ = tx.send((k, cmd, out));
+                        ctx.request_repaint();
+                    });
+                }
+            }
+            Action::SaveMemory { key, project, text } => {
+                let cwd = self
+                    .state
+                    .session(key)
+                    .map(|s| s.cwd.clone())
+                    .unwrap_or_default();
+                let (kind, msg) = match input_tools::memory_path(project, &cwd) {
+                    Some(p) => match input_tools::append_memory(&p, &text) {
+                        Ok(()) => (
+                            crate::state::NoteKind::Info,
+                            format!(
+                                "Saved to {}",
+                                if project {
+                                    "./CLAUDE.md"
+                                } else {
+                                    "~/.claude/CLAUDE.md"
+                                }
+                            ),
+                        ),
+                        Err(e) => (
+                            crate::state::NoteKind::Error,
+                            format!("Could not save memory: {e}"),
+                        ),
+                    },
+                    None => (
+                        crate::state::NoteKind::Error,
+                        "Could not find the home folder".to_owned(),
+                    ),
+                };
+                if let Some(s) = self.state.session_mut(key) {
+                    s.transcript.push(Item::Note {
+                        kind,
+                        text: msg,
+                        at: chrono::Local::now(),
+                    });
                 }
             }
             Action::Interrupt(k) => {
@@ -864,6 +1079,21 @@ impl DeckApp {
             self.state.hide_todos = !self.state.hide_todos;
         }
         if let Some(k) = self.active_key()
+            && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::L))
+            && let Some(s) = self.state.session_mut(k)
+        {
+            s.view_start = s.transcript.len();
+        }
+        // Esc with an empty box and queued messages takes them back (no interrupt).
+        if let Some(k) = self.active_key()
+            && !input::popup_open(ctx)
+            && self.queues.get(&k).is_some_and(|q| !q.is_empty())
+            && self.drafts.get(&k).is_none_or(|d| d.text.trim().is_empty())
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.restore_queue(k);
+        }
+        if let Some(k) = self.active_key()
             && self.is_alive(k)
             && self
                 .state
@@ -895,6 +1125,10 @@ impl eframe::App for DeckApp {
         self.housekeeping();
         let mut actions: Vec<Action> = Vec::new();
         self.shortcuts(ui.ctx(), &mut actions);
+        let copy_pressed = ui.input(|i| {
+            i.events.iter().any(|e| matches!(e, egui::Event::Copy))
+                || (i.modifiers.command && i.key_pressed(egui::Key::C))
+        });
 
         header::show(ui, self, &mut actions);
         usage::show_bottom(ui, self, &mut actions);
@@ -902,6 +1136,24 @@ impl eframe::App for DeckApp {
         diff::show(ui, self, &mut actions);
         chat::show(ui, self, &mut actions);
         sidebar::confirm_delete(ui.ctx(), self, &mut actions);
+
+        // Ctrl+C with nothing to copy and an empty box: show the exit hint.
+        let copied = ui.ctx().output(|o| {
+            o.commands
+                .iter()
+                .any(|c| matches!(c, egui::OutputCommand::CopyText(t) if !t.is_empty()))
+        });
+        if copy_pressed
+            && !copied
+            && self
+                .active_key()
+                .is_none_or(|k| self.drafts.get(&k).is_none_or(|d| d.text.is_empty()))
+        {
+            let now = ui.input(|i| i.time);
+            ui.data_mut(|d| d.insert_temp(input::ctrl_c_id(), now));
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(2100));
+        }
 
         for a in actions {
             self.perform(a);

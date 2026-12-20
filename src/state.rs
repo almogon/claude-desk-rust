@@ -117,6 +117,12 @@ pub enum Item {
         result: Option<(String, bool)>,
     },
     PermissionRequest(PermissionItem),
+    /// Local `!` shell command and its output (not part of the CLI transcript).
+    Shell {
+        command: String,
+        output: String,
+        failed: bool,
+    },
     Note {
         kind: NoteKind,
         text: String,
@@ -422,6 +428,8 @@ pub struct Session {
     pub streamed_chars: usize,
     /// Context tokens used by the last main-thread assistant message.
     pub last_context_tokens: u64,
+    /// Ctrl+L: the view starts at this transcript index (nothing is deleted).
+    pub view_start: usize,
 }
 
 /// Transcript note for a `system/*` subtype that has no dedicated variant.
@@ -601,6 +609,7 @@ impl Session {
             turn_started_at: None,
             streamed_chars: 0,
             last_context_tokens: 0,
+            view_start: 0,
         }
     }
 

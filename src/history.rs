@@ -105,6 +105,44 @@ pub fn scan_history(projects_dir: &Path, limit: usize) -> Vec<HistoryEntry> {
         .collect()
 }
 
+/// Real user prompts of the newest sessions run in `cwd`, oldest first
+/// (for Up-arrow recall and Ctrl+R). Reads at most `max_files` session files.
+pub fn load_user_prompts(projects_dir: &Path, cwd: &str, max_files: usize) -> Vec<String> {
+    let norm = |s: &str| s.replace('\\', "/").trim_end_matches('/').to_lowercase();
+    let want = norm(cwd);
+    let mut entries: Vec<HistoryEntry> = scan_history(projects_dir, 300)
+        .into_iter()
+        .filter(|e| e.cwd.as_deref().is_some_and(|c| norm(c) == want))
+        .collect();
+    entries.truncate(max_files);
+    entries.reverse(); // oldest first
+    let mut out = Vec::new();
+    for e in entries {
+        let Ok(file) = File::open(&e.path) else {
+            continue;
+        };
+        let mut reader = BufReader::new(file);
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            if !contains(&buf, br#""type":"user""#) {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_slice::<Value>(&buf)
+                && v.get("type").and_then(Value::as_str) == Some("user")
+                && let Some(t) = real_user_prompt(&v)
+            {
+                out.push(t);
+            }
+        }
+    }
+    out
+}
+
 /// Permanently deletes a session file and, if present, the CLI's sidecar
 /// folder next to it (`<session_id>/`: subagents, tool results).
 pub fn delete_session(path: &Path) -> std::io::Result<()> {

@@ -37,6 +37,7 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, actions: &mut Vec<Action>) {
             md,
             shared_md,
             deny_reasons,
+            queues,
             ..
         } = app;
         match selected {
@@ -55,9 +56,10 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, actions: &mut Vec<Action>) {
                                 welcome_box(ui, &s.cwd);
                                 ui.add_space(10.0);
                             }
+                            let from = s.view_start.min(s.transcript.len());
                             render_items(
                                 ui,
-                                &s.transcript,
+                                &s.transcript[from..],
                                 "main",
                                 cache,
                                 Some(key),
@@ -65,6 +67,12 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, actions: &mut Vec<Action>) {
                                 actions,
                             );
                             working_line(ui, s);
+                            for (text, _) in queues.get(&key).into_iter().flatten() {
+                                ui.label(
+                                    RichText::new(format!("> {} (queued)", trunc(text, 200)))
+                                        .color(MUTED),
+                                );
+                            }
                             ui.add_space(12.0);
                         });
                     });
@@ -587,6 +595,24 @@ fn item_view(
             });
         }
         Item::Thinking { text, .. } => thinking_view(ui, text),
+        Item::Shell {
+            command,
+            output,
+            failed,
+        } => {
+            ui.label(RichText::new(format!("! {command}")).color(theme::PINK));
+            let body = if output.is_empty() {
+                "(No content)".to_owned()
+            } else {
+                trunc(output, 20_000)
+            };
+            let color = if *failed { RED } else { MUTED };
+            ui.horizontal_top(|ui| {
+                ui.add_space(4.0);
+                ui.label(RichText::new("⎿").color(MUTED));
+                ui.label(RichText::new(body).monospace().color(color));
+            });
+        }
         Item::ToolUse { .. } => tool_row(ui, item),
         Item::PermissionRequest(p) => {
             permission::card(ui, p, interactive, cache, reasons, actions);

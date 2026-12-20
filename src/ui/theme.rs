@@ -38,6 +38,8 @@ pub const RED: Color32 = Color32::from_rgb(0xFF, 0x6B, 0x80);
 pub const OK: Color32 = Color32::from_rgb(0x4E, 0xBA, 0x65);
 /// Plan mode.
 pub const TEAL: Color32 = Color32::from_rgb(0x48, 0x96, 0x8C);
+/// Bash (`!`) mode.
+pub const PINK: Color32 = Color32::from_rgb(0xFD, 0x5D, 0xB1);
 /// Accept-edits mode.
 pub const PURPLE: Color32 = Color32::from_rgb(0xAF, 0x87, 0xFF);
 

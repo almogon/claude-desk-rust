@@ -1,5 +1,6 @@
 //! Message input at the bottom of the center area.
 
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::Arc;
@@ -10,10 +11,11 @@ use egui::text_selection::CCursorRange;
 use egui::{Event, Frame, Key, Margin, Modifiers, RichText, ScrollArea, Stroke, TextEdit, Ui};
 
 use super::theme::{self, ACCENT, BG, LINE, MUTED, R_CARD, RAISED, RED, SURFACE};
-use super::{Action, DeckApp, reading_column};
+use super::{Action, DeckApp, reading_column, trunc};
+use crate::input_tools::{PromptHistory, apply_mention, mention_query, next_mode, rank_files};
 use crate::protocol::{Attachment, SlashCommand};
 use crate::session::SessionKey;
-use crate::state::{SessionStatus, context_left_percent, filter_commands};
+use crate::state::{AppState, Item, SessionStatus, context_left_percent, filter_commands};
 
 /// Pasted text longer than this becomes an attachment instead of going into the box.
 const LONG_PASTE_LINES: usize = 15;
@@ -28,7 +30,39 @@ const THUMB: f32 = 48.0;
 pub struct Draft {
     pub text: String,
     pub attachments: Vec<Attachment>,
+    /// Up/Down prompt history.
+    hist: PromptHistory,
+    /// Ctrl+R search popup, when open.
+    search: Option<SearchState>,
+    /// `#` memory popup, when open.
+    save: Option<SaveState>,
+    mention_sel: usize,
+    mention_last: String,
+    /// Start of a mention the user dismissed with Esc.
+    mention_dismissed: Option<usize>,
+    mention_rect: Option<egui::Rect>,
 }
+
+/// Ctrl+R popup state.
+#[derive(Default)]
+struct SearchState {
+    query: String,
+    last_query: String,
+    selected: usize,
+    /// Focus the query field on the first frame.
+    fresh: bool,
+}
+
+/// `#` popup state: the note and the highlighted location (0 = project).
+struct SaveState {
+    text: String,
+    sel: usize,
+}
+
+/// Max `@file` suggestions.
+const MENTION_MAX: usize = 8;
+/// Max Ctrl+R results.
+const SEARCH_MAX: usize = 8;
 
 /// Encodes an RGBA image as a PNG attachment, downscaling it if the PNG is huge.
 fn image_attachment(mut img: image::RgbaImage) -> Option<Attachment> {
@@ -261,16 +295,47 @@ fn command_row(ui: &mut Ui, c: &SlashCommand, selected: bool, id: egui::Id) -> b
     resp.clicked()
 }
 
+/// What the prompt box is currently composing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputKind {
+    Normal,
+    /// Starts with `!`: a local shell command.
+    Bash,
+    /// Starts with `#`: a memory note.
+    Memory,
+}
+
+/// Memory (time of the last "nothing to copy" Ctrl+C) for the exit hint.
+pub fn ctrl_c_id() -> egui::Id {
+    egui::Id::NULL.with("ctrl_c_hint")
+}
+
 /// Line under the prompt box: permission mode hint (left), context left (right).
-fn status_line(ui: &mut Ui, mode: Option<&str>, ctx_left: Option<f64>) {
-    let (text, color) = match mode {
-        Some("acceptEdits") => ("⏵⏵ accept edits on (shift+tab to cycle)", theme::PURPLE),
-        Some("plan") => ("⏸ plan mode on (shift+tab to cycle)", theme::TEAL),
-        Some("auto" | "bypassPermissions") => {
-            ("⏵⏵ auto mode on (shift+tab to cycle)", theme::AMBER)
+fn status_line(ui: &mut Ui, mode: Option<&str>, ctx_left: Option<f64>, kind: InputKind) {
+    let now = ui.input(|i| i.time);
+    let ctrl_c = ui
+        .data(|d| d.get_temp::<f64>(ctrl_c_id()))
+        .is_some_and(|t| now - t < 2.0);
+    let (text, color) = if ctrl_c {
+        ("Press Ctrl+C again to exit", MUTED)
+    } else if kind == InputKind::Bash {
+        ("! for bash mode", theme::PINK)
+    } else if kind == InputKind::Memory {
+        ("# to memorize", theme::BLUE)
+    } else {
+        match mode {
+            Some("acceptEdits") => ("⏵⏵ accept edits on (shift+tab to cycle)", theme::PURPLE),
+            Some("plan") => ("⏸ plan mode on (shift+tab to cycle)", theme::TEAL),
+            Some("auto" | "bypassPermissions") => {
+                ("⏵⏵ auto mode on (shift+tab to cycle)", theme::AMBER)
+            }
+            _ => ("? for shortcuts", MUTED),
         }
-        _ => ("? for shortcuts", MUTED),
     };
+    if ctrl_c {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(2100));
+    }
     ui.add_space(2.0);
     ui.horizontal(|ui| {
         ui.label(RichText::new(text).small().color(color));
@@ -337,14 +402,27 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, key: SessionKey, actions: &mut Vec<A
 
             let id = ui.make_persistent_id(("input", key.0));
             let focused = ui.memory(|m| m.has_focus(id));
+            let ctx = ui.ctx().clone();
+            let cwd = app
+                .state
+                .session(key)
+                .map(|s| s.cwd.clone())
+                .unwrap_or_default();
+            let pending_perm = app
+                .state
+                .session(key)
+                .is_some_and(|s| s.pending_permissions().next().is_some());
+            app.request_prompts(&cwd);
+            // The draft is moved out while this panel runs and put back at the end.
+            let mut draft = std::mem::take(app.drafts.entry(key).or_default());
+            let cursor_idx = TextEdit::load_state(&ctx, id)
+                .and_then(|s| s.cursor.char_range())
+                .map(|r| -> usize { r.primary.index.into() });
+
             // Slash-command popup: keys are consumed here, before the TextEdit.
             let popup_id = ui.make_persistent_id(("cmd_popup", key.0));
             let mut pstate: PopupState = ui.data(|d| d.get_temp(popup_id)).unwrap_or_default();
-            let text_now = app
-                .drafts
-                .get(&key)
-                .map(|d| d.text.clone())
-                .unwrap_or_default();
+            let text_now = draft.text.clone();
             if pstate.last_text != text_now {
                 pstate.last_text.clone_from(&text_now);
                 pstate.selected = 0;
@@ -397,70 +475,349 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, key: SessionKey, actions: &mut Vec<A
                     }
                 });
             }
+
+            // `@file` mentions.
+            let pointer_in_mention = draft.mention_rect.is_some_and(|r| {
+                ui.input(|i| i.pointer.hover_pos())
+                    .is_some_and(|p| r.contains(p))
+            });
+            let mention = if (focused || pointer_in_mention)
+                && !popup_visible
+                && draft.search.is_none()
+                && draft.save.is_none()
+            {
+                cursor_idx.and_then(|c| mention_query(&text_now, c))
+            } else {
+                None
+            };
+            if mention.is_none() {
+                draft.mention_dismissed = None;
+            }
+            let mention_matches: Vec<String> = match &mention {
+                Some((start, q)) if !q.is_empty() && draft.mention_dismissed != Some(*start) => {
+                    app.request_files(&cwd);
+                    app.file_cache
+                        .get(&cwd)
+                        .and_then(|o| o.as_ref())
+                        .map(|idx| {
+                            rank_files(idx, q, MENTION_MAX)
+                                .into_iter()
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                }
+                _ => Vec::new(),
+            };
+            let mention_visible = !mention_matches.is_empty();
+            if let Some((_, q)) = &mention
+                && draft.mention_last != *q
+            {
+                draft.mention_last.clone_from(q);
+                draft.mention_sel = 0;
+            }
+            draft.mention_sel = draft
+                .mention_sel
+                .min(mention_matches.len().saturating_sub(1));
+            let mut mention_chosen: Option<usize> = None;
+            if mention_visible && focused {
+                let n = mention_matches.len();
+                let start = mention.as_ref().map(|m| m.0);
+                let sel = &mut draft.mention_sel;
+                let dismissed = &mut draft.mention_dismissed;
+                ui.input_mut(|i| {
+                    if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
+                        *sel = (*sel + 1) % n;
+                    }
+                    if i.consume_key(Modifiers::NONE, Key::ArrowUp) {
+                        *sel = (*sel + n - 1) % n;
+                    }
+                    if i.consume_key(Modifiers::NONE, Key::Escape) {
+                        *dismissed = start;
+                    }
+                    let tab = i.consume_key(Modifiers::NONE, Key::Tab);
+                    let enter = !i.modifiers.shift && i.consume_key(Modifiers::NONE, Key::Enter);
+                    if tab || enter {
+                        mention_chosen = Some(*sel);
+                    }
+                });
+            }
+
+            // Ctrl+R: reverse search over past prompts.
+            if draft.search.is_none()
+                && draft.save.is_none()
+                && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::R))
+            {
+                let entries = prompt_entries(&app.state, &app.prompt_cache, key, &cwd);
+                draft.hist.set_entries(entries);
+                draft.search = Some(SearchState {
+                    fresh: true,
+                    ..SearchState::default()
+                });
+            }
+            let search_open = draft.search.is_some();
+            let mut search_pick: Option<String> = None;
+            let mut search_close = false;
+            let search_results: Vec<String> = match &draft.search {
+                Some(st) => draft.hist.search(&st.query, SEARCH_MAX),
+                None => Vec::new(),
+            };
+            if let Some(st) = draft.search.as_mut() {
+                if st.last_query != st.query {
+                    st.last_query.clone_from(&st.query);
+                    st.selected = 0;
+                }
+                st.selected = st.selected.min(search_results.len().saturating_sub(1));
+                let n = search_results.len();
+                ui.input_mut(|i| {
+                    if n > 0 && i.consume_key(Modifiers::NONE, Key::ArrowDown) {
+                        st.selected = (st.selected + 1) % n;
+                    }
+                    if n > 0 && i.consume_key(Modifiers::NONE, Key::ArrowUp) {
+                        st.selected = (st.selected + n - 1) % n;
+                    }
+                    if i.consume_key(Modifiers::NONE, Key::Enter) {
+                        search_pick = search_results.get(st.selected).cloned();
+                        search_close = true;
+                    }
+                    if i.consume_key(Modifiers::NONE, Key::Escape) {
+                        search_close = true;
+                    }
+                });
+            }
+
+            // `#` memory: where to save.
+            let mut save_choice: Option<bool> = None;
+            let mut save_cancel = false;
+            if let Some(sv) = draft.save.as_mut() {
+                ui.input_mut(|i| {
+                    if i.consume_key(Modifiers::NONE, Key::Num1) {
+                        save_choice = Some(true);
+                    }
+                    if i.consume_key(Modifiers::NONE, Key::Num2) {
+                        save_choice = Some(false);
+                    }
+                    if i.consume_key(Modifiers::NONE, Key::ArrowDown)
+                        || i.consume_key(Modifiers::NONE, Key::ArrowUp)
+                    {
+                        sv.sel = 1 - sv.sel;
+                    }
+                    if i.consume_key(Modifiers::NONE, Key::Enter) {
+                        save_choice = Some(sv.sel == 0);
+                    }
+                    if i.consume_key(Modifiers::NONE, Key::Escape) {
+                        save_cancel = true;
+                    }
+                });
+            }
+            let save_open = draft.save.is_some();
+
+            // Shift+Tab cycles the permission mode.
+            if focused
+                && !popup_visible
+                && !mention_visible
+                && !search_open
+                && !save_open
+                && !pending_perm
+                && ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Tab))
+            {
+                let cur = mode.clone().unwrap_or_else(|| app.settings.mode.clone());
+                let next = next_mode(&cur).to_owned();
+                app.settings.mode.clone_from(&next);
+                actions.push(Action::SetMode(next));
+            }
+
+            // Up / Down walk the prompt history.
+            if focused && !popup_visible && !mention_visible && !search_open && !save_open {
+                let c = cursor_idx.unwrap_or_else(|| text_now.chars().count());
+                let first_line = !text_now.chars().take(c).any(|ch| ch == '\n');
+                let last_line = !text_now.chars().skip(c).any(|ch| ch == '\n');
+                let up =
+                    first_line && ui.input(|i| i.key_pressed(Key::ArrowUp) && !i.modifiers.any());
+                let down = last_line
+                    && draft.hist.is_navigating()
+                    && ui.input(|i| i.key_pressed(Key::ArrowDown) && !i.modifiers.any());
+                let mut loaded: Option<String> = None;
+                if up {
+                    if !draft.hist.is_navigating() {
+                        let entries = prompt_entries(&app.state, &app.prompt_cache, key, &cwd);
+                        draft.hist.set_entries(entries);
+                    }
+                    loaded = draft.hist.older(&text_now);
+                } else if down {
+                    loaded = draft.hist.newer();
+                }
+                if let Some(t) = loaded {
+                    ui.input_mut(|i| {
+                        i.consume_key(Modifiers::NONE, Key::ArrowUp);
+                        i.consume_key(Modifiers::NONE, Key::ArrowDown);
+                    });
+                    set_cursor(&ctx, id, t.chars().count());
+                    draft.text = t;
+                }
+            }
+
             // Enter sends; Shift+Enter falls through to the text edit (newline).
             let enter = focused
                 && !popup_visible
+                && !mention_visible
+                && !search_open
+                && !save_open
                 && ui.input_mut(|i| {
                     !i.modifiers.shift && i.consume_key(Modifiers::NONE, Key::Enter)
                 });
+
+            // -- popups (drawn above the box) --
             if popup_visible && !pstate.dismissed {
-                reading_column(ui, |ui| {
-                    let r = Frame::new()
-                        .fill(SURFACE)
-                        .stroke(Stroke::new(1.0, LINE))
-                        .corner_radius(R_CARD)
-                        .inner_margin(Margin::symmetric(6, 4))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            for (i, c) in matches.iter().enumerate() {
-                                if command_row(ui, c, i == pstate.selected, popup_id.with(i)) {
-                                    chosen = Some(c.name.clone());
-                                }
-                            }
-                        });
-                    pstate.rect = Some(r.response.rect);
-                    ui.add_space(4.0);
+                pstate.rect = popup_frame(ui, |ui| {
+                    for (i, c) in matches.iter().enumerate() {
+                        if command_row(ui, c, i == pstate.selected, popup_id.with(i)) {
+                            chosen = Some(c.name.clone());
+                        }
+                    }
                 });
             } else {
                 pstate.rect = None;
             }
+            draft.mention_rect = if mention_visible {
+                let sel = draft.mention_sel;
+                popup_frame(ui, |ui| {
+                    for (i, p) in mention_matches.iter().enumerate() {
+                        if plain_row(ui, &format!("@{p}"), i == sel, popup_id.with(("m", i))) {
+                            mention_chosen = Some(i);
+                        }
+                    }
+                })
+            } else {
+                None
+            };
+            if let Some(st) = draft.search.as_mut() {
+                let sel = st.selected;
+                let search_id = ui.make_persistent_id(("search", key.0));
+                popup_frame(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("search prompts:").color(MUTED));
+                        let r = ui.add(
+                            TextEdit::singleline(&mut st.query)
+                                .id(search_id)
+                                .frame(Frame::NONE)
+                                .desired_width(ui.available_width()),
+                        );
+                        if st.fresh {
+                            r.request_focus();
+                            st.fresh = false;
+                        }
+                    });
+                    for (i, p) in search_results.iter().enumerate() {
+                        let one_line = p.split_whitespace().collect::<Vec<_>>().join(" ");
+                        if plain_row(
+                            ui,
+                            &trunc(&one_line, 140),
+                            i == sel,
+                            popup_id.with(("s", i)),
+                        ) {
+                            search_pick = Some(p.clone());
+                            search_close = true;
+                        }
+                    }
+                });
+            }
+            if let Some(sv) = draft.save.as_mut() {
+                let sel = sv.sel;
+                popup_frame(ui, |ui| {
+                    ui.label(RichText::new("Save to:").color(MUTED));
+                    if plain_row(
+                        ui,
+                        "1. Project memory (./CLAUDE.md)",
+                        sel == 0,
+                        popup_id.with("save1"),
+                    ) {
+                        save_choice = Some(true);
+                    }
+                    if plain_row(
+                        ui,
+                        "2. User memory (~/.claude/CLAUDE.md)",
+                        sel == 1,
+                        popup_id.with("save2"),
+                    ) {
+                        save_choice = Some(false);
+                    }
+                });
+            }
+
+            // -- apply popup results --
             let mut draft_text_changed = false;
             if let Some(name) = chosen {
                 let text = format!("/{name} ");
-                let len = text.chars().count();
-                app.drafts.entry(key).or_default().text = text;
-                let ctx = ui.ctx().clone();
-                let mut st = TextEdit::load_state(&ctx, id).unwrap_or_default();
-                st.cursor
-                    .set_char_range(Some(CCursorRange::one(CCursor::new(len))));
-                st.store(&ctx, id);
+                set_cursor(&ctx, id, text.chars().count());
+                draft.text = text;
                 ui.memory_mut(|m| m.request_focus(id));
                 draft_text_changed = true;
             }
+            if let Some(i) = mention_chosen
+                && let (Some((start, _)), Some(path)) = (&mention, mention_matches.get(i))
+            {
+                let c = cursor_idx.unwrap_or_else(|| draft.text.chars().count());
+                let (t, nc) = apply_mention(&draft.text, *start, c, path);
+                draft.text = t;
+                set_cursor(&ctx, id, nc);
+                draft.mention_dismissed = None;
+                ui.memory_mut(|m| m.request_focus(id));
+            }
+            if search_close {
+                draft.search = None;
+                if let Some(t) = search_pick {
+                    set_cursor(&ctx, id, t.chars().count());
+                    draft.text = t;
+                }
+                ui.memory_mut(|m| m.request_focus(id));
+            }
+            if save_cancel {
+                draft.save = None;
+                ui.memory_mut(|m| m.request_focus(id));
+            }
+            if let Some(project) = save_choice
+                && let Some(sv) = draft.save.take()
+            {
+                actions.push(Action::SaveMemory {
+                    key,
+                    project,
+                    text: sv.text,
+                });
+                draft.text.clear();
+                ui.memory_mut(|m| m.request_focus(id));
+            }
             if draft_text_changed {
-                pstate.last_text = app
-                    .drafts
-                    .get(&key)
-                    .map(|d| d.text.clone())
-                    .unwrap_or_default();
+                pstate.last_text.clone_from(&draft.text);
                 pstate.selected = 0;
                 pstate.dismissed = false;
             }
-            let open = popup_visible && !pstate.dismissed;
+            let open =
+                (popup_visible && !pstate.dismissed) || mention_visible || search_open || save_open;
             ui.data_mut(|d| {
                 d.insert_temp(popup_id, pstate);
                 d.insert_temp(popup_open_id(), open);
             });
-            let draft = app.drafts.entry(key).or_default();
-            collect_incoming(ui, draft, focused);
+            collect_incoming(ui, &mut draft, focused);
+
+            let kind = if draft.text.starts_with('!') {
+                InputKind::Bash
+            } else if draft.text.starts_with('#') {
+                InputKind::Memory
+            } else {
+                InputKind::Normal
+            };
+            let (prefix, kind_color) = match kind {
+                InputKind::Bash => ("!", Some(theme::PINK)),
+                InputKind::Memory => ("#", Some(theme::BLUE)),
+                InputKind::Normal => (">", None),
+            };
+            let border = kind_color.unwrap_or(if focused { theme::LINE_FOCUS } else { LINE });
             let mut send = enter;
             reading_column(ui, |ui| {
                 Frame::new()
                     .fill(RAISED)
-                    .stroke(Stroke::new(
-                        1.0,
-                        if focused { theme::LINE_FOCUS } else { LINE },
-                    ))
+                    .stroke(Stroke::new(1.0, border))
                     .corner_radius(R_CARD)
                     .inner_margin(Margin::symmetric(10, 8))
                     .show(ui, |ui| {
@@ -472,7 +829,7 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, key: SessionKey, actions: &mut Vec<A
                             ui.add_space(4.0);
                         }
                         ui.horizontal_top(|ui| {
-                            ui.label(RichText::new(">").color(MUTED));
+                            ui.label(RichText::new(prefix).color(kind_color.unwrap_or(MUTED)));
                             let btn_w = 92.0;
                             let edit_w = (ui.available_width() - btn_w - 8.0).max(80.0);
                             let line_h = ui.text_style_height(&egui::TextStyle::Body);
@@ -521,14 +878,97 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, key: SessionKey, actions: &mut Vec<A
                             }
                         });
                     });
-                status_line(ui, mode.as_deref(), ctx_left);
+                status_line(ui, mode.as_deref(), ctx_left, kind);
             });
             if send && (!draft.text.trim().is_empty() || !draft.attachments.is_empty()) {
-                let text = draft.text.trim().to_owned();
-                let atts = std::mem::take(&mut draft.attachments);
-                actions.push(Action::Send(key, text, atts));
-                draft.text.clear();
+                match kind {
+                    InputKind::Bash => {
+                        let cmd = draft.text[1..].trim().to_owned();
+                        if !cmd.is_empty() {
+                            actions.push(Action::Shell(key, cmd));
+                            draft.text.clear();
+                            draft.hist.reset();
+                        }
+                    }
+                    InputKind::Memory => {
+                        let text = draft.text[1..].trim().to_owned();
+                        if !text.is_empty() {
+                            draft.save = Some(SaveState { text, sel: 0 });
+                        }
+                    }
+                    InputKind::Normal => {
+                        let text = draft.text.trim().to_owned();
+                        let atts = std::mem::take(&mut draft.attachments);
+                        actions.push(Action::Send(key, text, atts));
+                        draft.text.clear();
+                        draft.hist.reset();
+                    }
+                }
                 ui.memory_mut(|m| m.request_focus(id));
             }
+            app.drafts.insert(key, draft);
         });
+}
+
+/// Moves the text cursor of the input to a char index.
+fn set_cursor(ctx: &egui::Context, id: egui::Id, idx: usize) {
+    let mut st = TextEdit::load_state(ctx, id).unwrap_or_default();
+    st.cursor
+        .set_char_range(Some(CCursorRange::one(CCursor::new(idx))));
+    st.store(ctx, id);
+}
+
+/// Past prompts for Up / Ctrl+R: the project's history, then this session's messages.
+fn prompt_entries(
+    state: &AppState,
+    cache: &HashMap<String, Option<Vec<String>>>,
+    key: SessionKey,
+    cwd: &str,
+) -> Vec<String> {
+    let mut v = cache.get(cwd).and_then(Clone::clone).unwrap_or_default();
+    if let Some(s) = state.session(key) {
+        for it in &s.transcript {
+            if let Item::UserText { text, .. } = it {
+                v.push(text.clone());
+            }
+        }
+    }
+    v
+}
+
+/// Framed popup above the prompt box; returns its rect.
+fn popup_frame(ui: &mut Ui, add: impl FnOnce(&mut Ui)) -> Option<egui::Rect> {
+    reading_column(ui, |ui| {
+        let r = Frame::new()
+            .fill(SURFACE)
+            .stroke(Stroke::new(1.0, LINE))
+            .corner_radius(R_CARD)
+            .inner_margin(Margin::symmetric(6, 4))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                add(ui);
+            });
+        ui.add_space(4.0);
+        Some(r.response.rect)
+    })
+}
+
+/// One-line popup row; returns true if clicked.
+fn plain_row(ui: &mut Ui, text: &str, selected: bool, id: egui::Id) -> bool {
+    let fill = if selected {
+        ACCENT.gamma_multiply(0.2)
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    let inner = Frame::new()
+        .fill(fill)
+        .corner_radius(4)
+        .inner_margin(Margin::symmetric(6, 3))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let t = RichText::new(text);
+            ui.add(egui::Label::new(if selected { t.color(ACCENT) } else { t }).truncate());
+        });
+    ui.interact(inner.response.rect, id, egui::Sense::click())
+        .clicked()
 }

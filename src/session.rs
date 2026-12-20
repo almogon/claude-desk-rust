@@ -526,6 +526,28 @@ impl SessionHandle {
         Ok(())
     }
 
+    /// Like the two methods above, but `prefix` (e.g. `!` command output) is sent
+    /// to the CLI in front of `text` without being shown in the transcript.
+    pub fn send_user_message_prefixed(
+        &self,
+        prefix: &str,
+        text: &str,
+        attachments: &[Attachment],
+    ) -> Result<(), SessionError> {
+        let wire = format!("{prefix}{text}");
+        let line = if attachments.is_empty() {
+            user_message_line(&wire)
+        } else {
+            user_message_blocks_line(&wire, attachments)
+        };
+        self.send_line(line)?;
+        self.emitter.emit(SessionEventKind::UserSent {
+            text: text.to_owned(),
+            attachments: attachments.iter().map(Attachment::summary).collect(),
+        });
+        Ok(())
+    }
+
     /// Sends a user message whose content is an array of blocks (images,
     /// pasted texts, then the user's text).
     pub fn send_user_message_blocks(

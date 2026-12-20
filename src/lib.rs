@@ -10,6 +10,7 @@
 
 pub mod git;
 pub mod history;
+pub mod input_tools;
 pub mod protocol;
 pub mod read_guard;
 pub mod session;
