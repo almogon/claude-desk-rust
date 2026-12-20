@@ -8,6 +8,7 @@
 //!   [`state::AppState::apply`].
 //! * [`history`]: scanning/loading of `~/.claude/projects/*/*.jsonl`.
 
+pub mod cli_settings;
 pub mod git;
 pub mod history;
 pub mod input_tools;
