@@ -353,6 +353,7 @@ pub fn load_session(path: &Path) -> std::io::Result<LoadedSession> {
                     {
                         chips.push(AttachmentSummary {
                             label: "Imagen".into(),
+                            thumb: None,
                         });
                     }
                     ContentBlock::Text(t) => {
@@ -361,6 +362,7 @@ pub fn load_session(path: &Path) -> std::io::Result<LoadedSession> {
                             let lines = tt.lines().count().saturating_sub(2);
                             chips.push(AttachmentSummary {
                                 label: format!("Pasted text · {lines} lines"),
+                                thumb: None,
                             });
                             continue;
                         }

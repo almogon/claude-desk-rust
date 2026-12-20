@@ -9,12 +9,12 @@ use std::time::{Duration, Instant};
 
 // -- permission mode (Shift+Tab) ------------------------------------------------
 
-/// Next permission mode in the CLI order: default, accept edits, plan, bypass.
+/// Next permission mode in the CLI order: default, accept edits, plan (bypass is not in the cycle).
 pub fn next_mode(current: &str) -> &'static str {
     match current {
         "default" => "acceptEdits",
         "acceptEdits" => "plan",
-        "plan" => "bypassPermissions",
+        "plan" => "default",
         _ => "default",
     }
 }
@@ -262,12 +262,44 @@ fn clip(s: &str, max: usize) -> String {
     }
 }
 
-/// Shell invocations to try, in order: `bash -c` if available, else `cmd /C` on Windows.
+/// Finds Git Bash the way the CLI does (never the WSL `bash.exe` of System32):
+/// the `CLAUDE_CODE_GIT_BASH_PATH` override, then `bin/bash.exe` next to the
+/// `git.exe` found in the PATH (`...\Git\cmd\git.exe` -> `...\Git\bin\bash.exe`),
+/// then the default install folder. `exists` is injected for tests.
+pub fn resolve_git_bash(
+    env_override: Option<&str>,
+    git_exe: Option<&Path>,
+    default_path: &Path,
+    exists: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    if let Some(p) = env_override.filter(|p| !p.is_empty()) {
+        let p = PathBuf::from(p);
+        if exists(&p) {
+            return Some(p);
+        }
+    }
+    if let Some(root) = git_exe.and_then(|g| g.parent()).and_then(Path::parent) {
+        let p = root.join("bin").join("bash.exe");
+        if exists(&p) {
+            return Some(p);
+        }
+    }
+    exists(default_path).then(|| default_path.to_path_buf())
+}
+
+/// Shell invocations to try, in order: Git Bash (`bash -c`) on Windows, then `cmd /C`;
+/// `sh -c` elsewhere.
 fn shell_commands(cmd: &str) -> Vec<Command> {
     let mut v = Vec::new();
     if cfg!(windows) {
-        if which::which("bash").is_ok() {
-            let mut c = Command::new("bash");
+        let bash = resolve_git_bash(
+            std::env::var("CLAUDE_CODE_GIT_BASH_PATH").ok().as_deref(),
+            which::which("git").ok().as_deref(),
+            Path::new(r"C:\Program Files\Git\bin\bash.exe"),
+            Path::exists,
+        );
+        if let Some(b) = bash {
+            let mut c = Command::new(b);
             c.arg("-c").arg(cmd);
             v.push(c);
         }
@@ -404,7 +436,7 @@ mod tests {
     fn mode_cycle_follows_cli_order() {
         assert_eq!(next_mode("default"), "acceptEdits");
         assert_eq!(next_mode("acceptEdits"), "plan");
-        assert_eq!(next_mode("plan"), "bypassPermissions");
+        assert_eq!(next_mode("plan"), "default");
         assert_eq!(next_mode("bypassPermissions"), "default");
         assert_eq!(next_mode("whatever"), "default");
     }
@@ -452,6 +484,32 @@ mod tests {
         assert!(fuzzy_score("stt", "src/state.rs").is_some());
         assert!(fuzzy_score("xyz", "src/state.rs").is_none());
         assert_eq!(rank_files(&idx, "", 2).len(), 2);
+    }
+
+    #[test]
+    fn git_bash_resolution_order() {
+        let default = Path::new("C:/Program Files/Git/bin/bash.exe");
+        let git = Path::new("D:/Tools/Git/cmd/git.exe");
+        let derived = PathBuf::from("D:/Tools/Git/bin/bash.exe");
+        let over = PathBuf::from("E:/custom/bash.exe");
+        let all = |p: &Path| p == default || p == derived || p == over;
+        // Env override wins when it exists.
+        assert_eq!(
+            resolve_git_bash(Some("E:/custom/bash.exe"), Some(git), default, all),
+            Some(over.clone())
+        );
+        // A missing override falls through to the git.exe sibling.
+        assert_eq!(
+            resolve_git_bash(Some("E:/nope/bash.exe"), Some(git), default, all),
+            Some(derived.clone())
+        );
+        // No git in PATH: default install folder.
+        assert_eq!(
+            resolve_git_bash(None, None, default, all),
+            Some(default.to_path_buf())
+        );
+        // Nothing exists: caller falls back to cmd.
+        assert_eq!(resolve_git_bash(None, Some(git), default, |_| false), None);
     }
 
     #[test]

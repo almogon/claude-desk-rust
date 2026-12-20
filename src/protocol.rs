@@ -125,14 +125,50 @@ impl Attachment {
     pub fn summary(&self) -> AttachmentSummary {
         AttachmentSummary {
             label: self.label(),
+            thumb: match self {
+                Attachment::Image { id, png, .. } => make_thumbnail(*id, png),
+                Attachment::PastedText { .. } => None,
+            },
         }
     }
 }
 
-/// Transcript-side description of an attachment (no payload).
+/// Height of the in-memory thumbnails shown in the chat.
+const THUMB_HEIGHT: u32 = 120;
+
+/// Small PNG copy of an image, kept only in memory (never persisted).
+fn make_thumbnail(id: u64, png: &[u8]) -> Option<Thumbnail> {
+    let img = image::load_from_memory(png).ok()?;
+    let img = if img.height() > THUMB_HEIGHT {
+        img.resize(
+            u32::MAX,
+            THUMB_HEIGHT,
+            image::imageops::FilterType::Triangle,
+        )
+    } else {
+        img
+    };
+    let mut buf = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+        .ok()?;
+    Some(Thumbnail {
+        id,
+        png: std::sync::Arc::from(buf),
+    })
+}
+
+/// Reduced copy of an attached image (PNG bytes), in memory only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Thumbnail {
+    pub id: u64,
+    pub png: std::sync::Arc<[u8]>,
+}
+
+/// Transcript-side description of an attachment (label and optional thumbnail).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttachmentSummary {
     pub label: String,
+    pub thumb: Option<Thumbnail>,
 }
 
 /// Builds the JSON line for a user message with attachments: `content` is an

@@ -563,6 +563,17 @@ fn item_view(
                             if !attachments.is_empty() {
                                 ui.horizontal_wrapped(|ui| {
                                     for a in attachments {
+                                        if let Some(t) = &a.thumb {
+                                            ui.add(
+                                                egui::Image::from_bytes(
+                                                    format!("bytes://thumb-{}.png", t.id),
+                                                    egui::load::Bytes::Shared(t.png.clone()),
+                                                )
+                                                .max_height(120.0)
+                                                .corner_radius(4),
+                                            );
+                                            continue;
+                                        }
                                         Frame::new()
                                             .fill(BG)
                                             .corner_radius(R_CARD)
