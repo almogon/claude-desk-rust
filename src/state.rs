@@ -350,11 +350,11 @@ pub enum SessionStatus {
 /// UI grouping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionGroup {
-    /// "Corriendo"
+    /// "Running"
     Running,
-    /// "Pendientes"
+    /// "Pending"
     Pending,
-    /// "Terminadas"
+    /// "Finished"
     Finished,
 }
 
@@ -824,7 +824,7 @@ impl Session {
         list.into_iter().map(|(_, t)| t).collect()
     }
 
-    /// Group for the Corriendo / Pendientes / Terminadas lists.
+    /// Group for the Running / Pending / Finished lists.
     pub fn group(&self) -> SessionGroup {
         match self.status {
             SessionStatus::Starting | SessionStatus::Running => SessionGroup::Running,
@@ -1580,7 +1580,7 @@ impl AppState {
         Some(&mut self.sessions[i])
     }
 
-    /// Sessions grouped as Corriendo / Pendientes / Terminadas.
+    /// Sessions grouped as Running / Pending / Finished.
     pub fn grouped(&self) -> Grouped<'_> {
         let mut g = Grouped::default();
         for s in &self.sessions {

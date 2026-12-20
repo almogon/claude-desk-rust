@@ -86,12 +86,12 @@ pub fn status_color(status: &SessionStatus) -> Color32 {
 /// Label of a session status.
 pub fn status_label(status: &SessionStatus) -> &'static str {
     match status {
-        SessionStatus::Starting => "Iniciando",
+        SessionStatus::Starting => "Starting",
         SessionStatus::Running => "Working",
-        SessionStatus::Pending(PendingReason::Permission) => "Necesita permiso",
-        SessionStatus::Pending(PendingReason::AwaitingInput) => "Esperando tu mensaje",
+        SessionStatus::Pending(PendingReason::Permission) => "Needs permission",
+        SessionStatus::Pending(PendingReason::AwaitingInput) => "Waiting for your message",
         SessionStatus::Finished { error: Some(_) } => "Error",
-        SessionStatus::Finished { error: None } => "Terminada",
+        SessionStatus::Finished { error: None } => "Finished",
     }
 }
 
