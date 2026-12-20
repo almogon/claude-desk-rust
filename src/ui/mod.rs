@@ -5,6 +5,7 @@
 pub mod chat;
 pub mod diff;
 pub mod header;
+pub mod inline_diff;
 pub mod input;
 pub mod permission;
 pub mod sidebar;
@@ -855,6 +856,12 @@ impl DeckApp {
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
             ctx.memory_mut(|m| m.request_focus(sidebar::filter_id()));
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::O)) {
+            self.state.verbose_transcript = !self.state.verbose_transcript;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::T)) {
+            self.state.hide_todos = !self.state.hide_todos;
         }
         if let Some(k) = self.active_key()
             && self.is_alive(k)

@@ -27,6 +27,10 @@ pub enum NoteKind {
     System,
     Info,
     Error,
+    /// Conversation compacted (`system/compact_boundary`); drawn as a separator.
+    Compact,
+    /// Hook output; only shown in verbose mode.
+    Hook,
 }
 
 /// Summary of a finished turn (from `result`).
@@ -97,6 +101,11 @@ pub enum Item {
     },
     /// Assistant text. `finalized == false` while it is still streaming.
     AssistantText {
+        text: String,
+        finalized: bool,
+    },
+    /// Model reasoning (`thinking` block). `finalized == false` while streaming.
+    Thinking {
         text: String,
         finalized: bool,
     },
@@ -405,12 +414,52 @@ pub struct Session {
     last_total_cost: Option<f64>,
     /// Item index of the assistant text currently streaming.
     streaming_text: Option<usize>,
+    /// Item index of the thinking block currently streaming.
+    streaming_thinking: Option<usize>,
     /// When the current turn started (user message sent).
     pub turn_started_at: Option<std::time::Instant>,
     /// Characters streamed (text and thinking) since the turn started.
     pub streamed_chars: usize,
     /// Context tokens used by the last main-thread assistant message.
     pub last_context_tokens: u64,
+}
+
+/// Transcript note for a `system/*` subtype that has no dedicated variant.
+/// Tolerant: only the subtype has to match, every other field is optional.
+pub fn system_note(subtype: &str, raw: &Value) -> Option<(NoteKind, String)> {
+    let s = |k: &str| raw.get(k).and_then(Value::as_str).filter(|v| !v.is_empty());
+    if subtype == "compact_boundary" {
+        return Some((
+            NoteKind::Compact,
+            "Conversation compacted · ctrl+o for history".to_owned(),
+        ));
+    }
+    if subtype.starts_with("hook") {
+        let name = s("hook_name").or_else(|| s("hook_event")).unwrap_or("hook");
+        let output = s("output")
+            .or_else(|| s("stdout"))
+            .or_else(|| s("stderr"))
+            .unwrap_or("");
+        let one_line = output.split_whitespace().collect::<Vec<_>>().join(" ");
+        let failed = s("outcome") == Some("error")
+            || raw
+                .get("exit_code")
+                .and_then(Value::as_i64)
+                .is_some_and(|c| c != 0)
+            || one_line.to_lowercase().contains("error");
+        let text = if one_line.is_empty() {
+            format!("hook {name}")
+        } else {
+            format!("hook {name}: {}", truncate_title(&one_line, 160))
+        };
+        let kind = if failed {
+            NoteKind::Error
+        } else {
+            NoteKind::Hook
+        };
+        return Some((kind, text));
+    }
+    None
 }
 
 /// Percentage of context left until auto-compact (92% of the window).
@@ -548,6 +597,7 @@ impl Session {
             outstanding_turns: 0,
             last_total_cost: None,
             streaming_text: None,
+            streaming_thinking: None,
             turn_started_at: None,
             streamed_chars: 0,
             last_context_tokens: 0,
@@ -673,6 +723,14 @@ impl Session {
 
     /// Closes the currently streaming text (if any), dropping it if empty.
     fn close_streaming(&mut self) {
+        if let Some(i) = self.streaming_thinking.take()
+            && let Some(Item::Thinking { text, finalized }) = self.transcript.get_mut(i)
+        {
+            *finalized = true;
+            if text.is_empty() && i + 1 == self.transcript.len() {
+                self.transcript.pop();
+            }
+        }
         if let Some(i) = self.streaming_text.take()
             && let Some(Item::AssistantText { text, finalized }) = self.transcript.get_mut(i)
         {
@@ -698,6 +756,57 @@ impl Session {
         };
         if let Item::AssistantText { text, .. } = &mut self.transcript[idx] {
             text.push_str(delta);
+        }
+    }
+
+    fn thinking_delta(&mut self, delta: &str) {
+        let idx = match self.streaming_thinking {
+            Some(i) if matches!(self.transcript.get(i), Some(Item::Thinking { .. })) => i,
+            _ => {
+                self.transcript.push(Item::Thinking {
+                    text: String::new(),
+                    finalized: false,
+                });
+                let i = self.transcript.len() - 1;
+                self.streaming_thinking = Some(i);
+                i
+            }
+        };
+        if let Item::Thinking { text, .. } = &mut self.transcript[idx] {
+            text.push_str(delta);
+        }
+    }
+
+    /// A complete thinking block arrived: replace/finalize the streamed item,
+    /// or append a new one when nothing was streaming. Empty (redacted)
+    /// blocks are not shown.
+    fn finalize_thinking(&mut self, full: &str) {
+        let streamed = self.streaming_thinking.take().or_else(|| {
+            // The stream may already have been closed: reuse the last item if it matches.
+            match self.transcript.last() {
+                Some(Item::Thinking { text, .. })
+                    if !text.is_empty()
+                        && (full.starts_with(text.as_str()) || text.starts_with(full)) =>
+                {
+                    Some(self.transcript.len() - 1)
+                }
+                _ => None,
+            }
+        });
+        if let Some(i) = streamed
+            && let Some(Item::Thinking { text, finalized }) = self.transcript.get_mut(i)
+        {
+            if !full.is_empty() {
+                *text = full.to_owned();
+            }
+            *finalized = true;
+            return;
+        }
+        if !full.is_empty() {
+            self.transcript.push(Item::Thinking {
+                text: full.to_owned(),
+                finalized: true,
+            });
         }
     }
 
@@ -761,7 +870,13 @@ impl Session {
                 self.note(NoteKind::System, text, now);
             }
             Incoming::Task(t) => self.apply_task(t, now),
-            Incoming::OtherSystem { .. } | Incoming::Unknown(_) => {}
+            Incoming::OtherSystem { subtype, raw } => {
+                if let Some((kind, text)) = system_note(subtype, raw) {
+                    self.close_streaming();
+                    self.note(kind, text, now);
+                }
+            }
+            Incoming::Unknown(_) => {}
             Incoming::StreamEvent(se) => {
                 if se.parent_tool_use_id.is_some() {
                     return; // subagent partials are not rendered
@@ -778,12 +893,18 @@ impl Session {
                         if matches!(block, ContentBlock::Text(_)) {
                             self.stream_delta("");
                         }
+                        if matches!(block, ContentBlock::Thinking(_)) {
+                            self.thinking_delta("");
+                        }
                     }
                     StreamKind::TextDelta { text, .. } => {
                         self.streamed_chars += text.chars().count();
                         self.stream_delta(text);
                     }
-                    StreamKind::ThinkingDelta { chars, .. } => self.streamed_chars += chars,
+                    StreamKind::ThinkingDelta { chars, text, .. } => {
+                        self.streamed_chars += chars;
+                        self.thinking_delta(text);
+                    }
                     StreamKind::BlockStop { .. } | StreamKind::MessageStop => {
                         self.close_streaming()
                     }
@@ -948,6 +1069,7 @@ impl Session {
                         self.finalize_text(t);
                     }
                 }
+                ContentBlock::Thinking(t) => self.finalize_thinking(t),
                 ContentBlock::ToolUse { id, name, input } => {
                     self.close_streaming();
                     push_tool_use(&mut self.transcript, id, name, input);
@@ -1243,6 +1365,10 @@ pub struct AppState {
     day_usage: Option<DayUsage>,
     rate_limits: RateLimits,
     usage_text: Option<UsageText>,
+    /// Ctrl+O: tool results and thinking shown expanded.
+    pub verbose_transcript: bool,
+    /// Ctrl+T: task list hidden.
+    pub hide_todos: bool,
 }
 
 impl AppState {
@@ -1543,6 +1669,45 @@ mod command_tests {
 #[cfg(test)]
 mod context_tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn compact_boundary_becomes_a_note() {
+        let (kind, text) = system_note("compact_boundary", &json!({})).unwrap();
+        assert_eq!(kind, NoteKind::Compact);
+        assert!(text.contains("compacted"));
+        assert!(system_note("thinking_tokens", &json!({})).is_none());
+    }
+
+    #[test]
+    fn hook_notes_flag_errors() {
+        let (k, t) = system_note(
+            "hook_response",
+            &json!({"hook_name":"fmt","output":"ok  done"}),
+        )
+        .unwrap();
+        assert_eq!(k, NoteKind::Hook);
+        assert_eq!(t, "hook fmt: ok done");
+        let (k, _) =
+            system_note("hook_response", &json!({"hook_name":"fmt","exit_code":2})).unwrap();
+        assert_eq!(k, NoteKind::Error);
+    }
+
+    #[test]
+    fn thinking_stream_then_final_block() {
+        let mut s = Session::new(NewSession::new(SessionKey(1), "C:\\work"), Local::now());
+        s.thinking_delta("a");
+        s.thinking_delta("b");
+        s.close_streaming();
+        s.finalize_thinking("ab");
+        assert_eq!(
+            s.transcript,
+            vec![Item::Thinking {
+                text: "ab".into(),
+                finalized: true
+            }]
+        );
+    }
 
     #[test]
     fn context_left_uses_model_window() {

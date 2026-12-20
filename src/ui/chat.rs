@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use egui::{Align, Frame, Layout, Margin, RichText, ScrollArea, Sense, Ui};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 
+use super::inline_diff;
 use super::theme::{self, ACCENT, BG, MUTED, OK, R_BUBBLE, R_CARD, RAISED, RED};
 use super::{
     Action, DeckApp, Selected, dot, fmt_cost, fmt_duration_ms, fmt_tokens, input, permission,
@@ -14,13 +15,17 @@ use crate::session::SessionKey;
 use crate::state::{Item, NoteKind, Session, SessionStatus, TodoItem, TodoStatus, TurnSummary};
 
 pub fn show(ui: &mut Ui, app: &mut DeckApp, actions: &mut Vec<Action>) {
+    let verbose = app.state.verbose_transcript;
+    ui.data_mut(|d| d.insert_temp(verbose_id(), verbose));
     // The input panel must be declared before the central panel.
     if let Some(k) = app.active_key()
         && app.state.session(k).is_some()
     {
         input::show(ui, app, k, actions);
         // Declared after the input panel so it sits just above it.
-        if let Some(s) = app.state.session(k) {
+        if !app.state.hide_todos
+            && let Some(s) = app.state.session(k)
+        {
             todo_strip(ui, s);
         }
     }
@@ -249,6 +254,87 @@ pub fn render_items(
     }
 }
 
+fn verbose_id() -> egui::Id {
+    egui::Id::NULL.with("verbose_transcript")
+}
+
+/// Whether the transcript is in verbose mode (Ctrl+O). Published each frame by [`show`].
+fn is_verbose(ui: &Ui) -> bool {
+    ui.data(|d| d.get_temp::<bool>(verbose_id()))
+        .unwrap_or(false)
+}
+
+/// Collapsible `✻ Thinking…` line; click (or verbose mode) shows the text.
+fn thinking_view(ui: &mut Ui, text: &str) {
+    let state_id = ui.make_persistent_id("think_open");
+    let open = ui.data(|d| d.get_temp::<bool>(state_id)).unwrap_or(false);
+    let verbose = is_verbose(ui);
+    let shown = open || verbose;
+    let label = if shown {
+        "✻ Thinking…"
+    } else {
+        "✻ Thinking… (ctrl+o to expand)"
+    };
+    let head =
+        ui.add(egui::Label::new(RichText::new(label).italics().color(MUTED)).selectable(false));
+    let resp = ui
+        .interact(head.rect, state_id.with("click"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.clicked() {
+        ui.data_mut(|d| d.insert_temp(state_id, !open));
+    }
+    if shown {
+        ui.horizontal_top(|ui| {
+            ui.add_space(16.0);
+            ui.add(egui::Label::new(RichText::new(text).italics().color(MUTED)).wrap());
+        });
+    }
+}
+
+/// Draws diff rows: line number, `+`/`-`, tinted full-width background, mono font.
+fn diff_block(ui: &mut Ui, lines: &[inline_diff::DiffLine]) {
+    use inline_diff::DiffKind;
+    const ROW_H: f32 = 16.0;
+    let font = egui::FontId::monospace(12.0);
+    ui.spacing_mut().item_spacing.y = 0.0;
+    for l in lines {
+        let (rect, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), Sense::hover());
+        let (bg, prefix) = match l.kind {
+            DiffKind::Add => (Some(theme::tint(OK, 40)), "+ "),
+            DiffKind::Remove => (Some(theme::tint(RED, 40)), "- "),
+            DiffKind::Context => (None, "  "),
+            DiffKind::Note => (None, ""),
+        };
+        let painter = ui.painter().with_clip_rect(rect);
+        if let Some(bg) = bg {
+            painter.rect_filled(rect, 0, bg);
+        }
+        if let Some(n) = l.number {
+            painter.text(
+                rect.left_center() + egui::vec2(4.0, 0.0),
+                egui::Align2::LEFT_CENTER,
+                format!("{n:>4}"),
+                font.clone(),
+                MUTED,
+            );
+        }
+        let color = if l.kind == DiffKind::Note {
+            MUTED
+        } else {
+            theme::TEXT
+        };
+        let text: String = l.text.replace('\t', "    ").chars().take(400).collect();
+        painter.text(
+            rect.left_center() + egui::vec2(48.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            format!("{prefix}{text}"),
+            font.clone(),
+            color,
+        );
+    }
+}
+
 /// Main argument of a tool call, shown in parentheses after its name.
 fn tool_arg(name: &str, input: &serde_json::Value) -> String {
     let text = |k: &str| input.get(k).and_then(|v| v.as_str());
@@ -275,20 +361,6 @@ fn tool_arg(name: &str, input: &serde_json::Value) -> String {
 /// File name (last path component) of a path.
 fn base_name(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
-}
-
-/// Lines added / removed between two texts, ignoring the common head and tail.
-fn diff_counts(old: &str, new: &str) -> (usize, usize) {
-    let o: Vec<&str> = old.lines().collect();
-    let n: Vec<&str> = new.lines().collect();
-    let head = o.iter().zip(&n).take_while(|(a, b)| a == b).count();
-    let tail = o[head..]
-        .iter()
-        .rev()
-        .zip(n[head..].iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    (n.len() - head - tail, o.len() - head - tail)
 }
 
 /// One-line result of a tool call (the `⎿` row) and its color.
@@ -320,31 +392,17 @@ fn tool_result_line(
         .unwrap_or("file");
     let s = match name {
         "Read" => format!("Read {} lines", text.lines().count()),
-        "Edit" | "MultiEdit" => {
-            let get = |v: &serde_json::Value, k: &str| {
-                v.get(k)
-                    .and_then(|x| x.as_str())
-                    .unwrap_or_default()
-                    .to_owned()
-            };
-            let mut pairs = Vec::new();
-            if name == "Edit" {
-                pairs.push((get(input, "old_string"), get(input, "new_string")));
-            } else if let Some(arr) = input.get("edits").and_then(|v| v.as_array()) {
-                for e in arr {
-                    pairs.push((get(e, "old_string"), get(e, "new_string")));
-                }
+        "Edit" | "MultiEdit" => match inline_diff::tool_diff(name, input) {
+            Some(d) => {
+                let (a, r) = inline_diff::counts(&d);
+                format!(
+                    "Updated {file} with {a} addition{} and {r} removal{}",
+                    if a == 1 { "" } else { "s" },
+                    if r == 1 { "" } else { "s" }
+                )
             }
-            let (a, r) = pairs
-                .iter()
-                .map(|(o, n)| diff_counts(o, n))
-                .fold((0, 0), |acc, x| (acc.0 + x.0, acc.1 + x.1));
-            if pairs.is_empty() {
-                format!("Updated {file}")
-            } else {
-                format!("Updated {file} (+{a} -{r})")
-            }
-        }
+            None => format!("Updated {file}"),
+        },
         "Write" => {
             let n = input
                 .get("content")
@@ -399,7 +457,16 @@ fn tool_row(ui: &mut Ui, item: &Item) {
     let state_id = ui.make_persistent_id(("tool_open", id));
     let open = ui.data(|d| d.get_temp::<bool>(state_id)).unwrap_or(false);
     let arg = tool_arg(name, input);
-    let (line, line_color) = tool_result_line(name, input, result);
+    let (mut line, line_color) = tool_result_line(name, input, result);
+    let diff = inline_diff::tool_diff(name, input);
+    let verbose = is_verbose(ui);
+    let expandable = match result {
+        Some((text, false)) => diff.is_some() || text.lines().count() > 1,
+        _ => false,
+    };
+    if expandable && !verbose && !open {
+        line.push_str("  (ctrl+o to expand)");
+    }
     let group = ui.vertical(|ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
@@ -430,7 +497,9 @@ fn tool_row(ui: &mut Ui, item: &Item) {
     if resp.clicked() {
         ui.data_mut(|d| d.insert_temp(state_id, !open));
     }
-    if open && let Some((text, is_err)) = result {
+    if (open || verbose)
+        && let Some((text, is_err)) = result
+    {
         ui.horizontal(|ui| {
             ui.add_space(22.0);
             Frame::new()
@@ -444,13 +513,18 @@ fn tool_row(ui: &mut Ui, item: &Item) {
                         .max_height(320.0)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            let c = if *is_err { RED } else { theme::TEXT };
-                            ui.label(
-                                RichText::new(trunc(text, 20_000))
-                                    .monospace()
-                                    .small()
-                                    .color(c),
-                            );
+                            let show_diff = !*is_err && diff.is_some();
+                            if let Some(d) = diff.as_ref().filter(|_| show_diff) {
+                                diff_block(ui, d);
+                            } else {
+                                let c = if *is_err { RED } else { theme::TEXT };
+                                ui.label(
+                                    RichText::new(trunc(text, 20_000))
+                                        .monospace()
+                                        .small()
+                                        .color(c),
+                                );
+                            }
                         });
                 });
         });
@@ -506,18 +580,35 @@ fn item_view(
                 ui.label(RichText::new("●").color(theme::TEXT));
                 ui.vertical(|ui| {
                     ui.set_max_width(w);
-                    CommonMarkViewer::new().show(ui, cache, text);
+                    CommonMarkViewer::new()
+                        .syntax_theme_dark("base16-ocean.dark")
+                        .show(ui, cache, text);
                 });
             });
         }
+        Item::Thinking { text, .. } => thinking_view(ui, text),
         Item::ToolUse { .. } => tool_row(ui, item),
         Item::PermissionRequest(p) => {
             permission::card(ui, p, interactive, cache, reasons, actions);
         }
-        Item::Note { kind, text, .. } => {
-            let color = if *kind == NoteKind::Error { RED } else { MUTED };
-            ui.label(RichText::new(text).small().color(color));
-        }
+        Item::Note { kind, text, .. } => match kind {
+            NoteKind::Compact => {
+                ui.separator();
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new(format!("✻ {text}")).small().color(MUTED));
+                });
+                ui.separator();
+            }
+            NoteKind::Hook => {
+                if is_verbose(ui) {
+                    ui.label(RichText::new(format!("⎿  {text}")).small().color(MUTED));
+                }
+            }
+            _ => {
+                let color = if *kind == NoteKind::Error { RED } else { MUTED };
+                ui.label(RichText::new(text).small().color(color));
+            }
+        },
         Item::TurnSummary(t) => {
             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                 ui.label(RichText::new(turn_short(t)).small().color(MUTED))

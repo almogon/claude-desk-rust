@@ -578,13 +578,32 @@ pub struct StreamEvent {
 /// The inner raw SSE event.
 #[derive(Debug, Clone)]
 pub enum StreamKind {
-    MessageStart { model: Option<String> },
-    BlockStart { index: u32, block: ContentBlock },
-    TextDelta { index: u32, text: String },
-    InputJsonDelta { index: u32, partial_json: String },
-    ThinkingDelta { index: u32, chars: usize },
-    BlockStop { index: u32 },
-    MessageDelta { stop_reason: Option<String> },
+    MessageStart {
+        model: Option<String>,
+    },
+    BlockStart {
+        index: u32,
+        block: ContentBlock,
+    },
+    TextDelta {
+        index: u32,
+        text: String,
+    },
+    InputJsonDelta {
+        index: u32,
+        partial_json: String,
+    },
+    ThinkingDelta {
+        index: u32,
+        chars: usize,
+        text: String,
+    },
+    BlockStop {
+        index: u32,
+    },
+    MessageDelta {
+        stop_reason: Option<String>,
+    },
     MessageStop,
     Other(Value),
 }
@@ -616,10 +635,14 @@ impl StreamEvent {
                         index,
                         partial_json: get_str(&d, "partial_json").unwrap_or_default(),
                     },
-                    Some("thinking_delta") => StreamKind::ThinkingDelta {
-                        index,
-                        chars: get_str(&d, "thinking").map_or(0, |t| t.chars().count()),
-                    },
+                    Some("thinking_delta") => {
+                        let text = get_str(&d, "thinking").unwrap_or_default();
+                        StreamKind::ThinkingDelta {
+                            index,
+                            chars: text.chars().count(),
+                            text,
+                        }
+                    }
                     _ => StreamKind::Other(ev),
                 }
             }
@@ -854,6 +877,21 @@ impl ControlResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thinking_delta_carries_text() {
+        let line = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm ok"}}}"#;
+        let Incoming::StreamEvent(se) = Incoming::parse_line(line).unwrap() else {
+            panic!("expected stream event");
+        };
+        match se.kind {
+            StreamKind::ThinkingDelta { text, chars, .. } => {
+                assert_eq!(text, "hmm ok");
+                assert_eq!(chars, 6);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
 
     #[test]
     fn unknown_types_are_tolerated() {
