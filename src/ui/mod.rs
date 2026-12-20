@@ -31,7 +31,7 @@ use crate::history::{self, HistoryEntry, LoadedSession};
 use crate::input_tools::{self, ShellOutput};
 use crate::protocol::{Attachment, Incoming, PermissionDecision, PermissionMode};
 use crate::session::{
-    Notifier, SessionConfig, SessionEvent, SessionEventKind, SessionHandle, SessionKey,
+    self, Notifier, SessionConfig, SessionEvent, SessionEventKind, SessionHandle, SessionKey,
     run_usage_command,
 };
 use crate::state::{AppState, Item, NewSession, PendingReason, SessionStatus};
@@ -194,6 +194,12 @@ pub enum Action {
     Delete(SessionKey),
     Send(SessionKey, String, Vec<Attachment>),
     Interrupt(SessionKey),
+    /// Ask for confirmation before stopping a background session to resume it here.
+    AskTakeOver(SessionKey),
+    /// Stop the background session (`claude stop`) and resume it here.
+    TakeOver(SessionKey),
+    /// Resume a copy of the background session (`--fork-session`).
+    ForkBackground(SessionKey),
     Permission {
         key: SessionKey,
         request_id: String,
@@ -245,6 +251,8 @@ struct Launch {
     mode: Option<String>,
     /// Fork the resumed session at this assistant message uuid (rewind).
     fork_at: Option<String>,
+    /// Branch off a copy of the resumed session (`--fork-session`).
+    fork: bool,
     rewind_points: Vec<crate::state::RewindPoint>,
     last_assistant_uuid: Option<String>,
 }
@@ -302,7 +310,12 @@ pub struct DeckApp {
     /// `!` outputs waiting to be prepended to the next user message.
     pub pending_bash: HashMap<SessionKey, String>,
     /// Watchers of the session files, to pick up turns written from a terminal.
-    watchers: HashMap<SessionKey, crate::terminal_sync::SessionWatcher>,
+    /// The flag is true for a watcher that reports every line (background session).
+    watchers: HashMap<SessionKey, (crate::terminal_sync::SessionWatcher, bool)>,
+    /// Result of `claude stop` for a take-over.
+    takeover_chan: Chan<(SessionKey, Result<(), String>)>,
+    /// Background session the user is asked to confirm taking over.
+    pub confirm_takeover: Option<SessionKey>,
     /// Open `/model`, `/effort` or `/resume` picker.
     pub picker: Option<pickers::Picker>,
     /// Resume the history entry as soon as it finishes loading (`/resume`).
@@ -384,6 +397,8 @@ impl DeckApp {
             queues: HashMap::new(),
             pending_bash: HashMap::new(),
             watchers: HashMap::new(),
+            takeover_chan: Chan::new(),
+            confirm_takeover: None,
             notified: HashMap::new(),
             status_cfg: HashMap::new(),
             status_runs: HashMap::new(),
@@ -497,6 +512,22 @@ impl DeckApp {
                 self.handles.remove(&ev.session_key);
             }
             self.ensure_watcher(ev.session_key);
+        }
+        while let Ok((k, r)) = self.takeover_chan.rx.try_recv() {
+            match r {
+                Ok(()) => {
+                    self.restart_with_current(k, "Took over the background session", false);
+                }
+                Err(e) => {
+                    if let Some(s) = self.state.session_mut(k) {
+                        s.transcript.push(Item::Note {
+                            kind: crate::state::NoteKind::Error,
+                            text: e,
+                            at: chrono::Local::now(),
+                        });
+                    }
+                }
+            }
         }
         while let Ok((cwd, list)) = self.prompts_chan.rx.try_recv() {
             self.prompt_cache.insert(cwd, Some(list));
@@ -751,13 +782,22 @@ impl DeckApp {
     }
 
     /// Starts watching the session file once the session id is known, and
-    /// stops when the process is gone.
+    /// stops when the process is gone. A background session has no process of
+    /// ours, so its watcher reports every line, whoever wrote it.
     fn ensure_watcher(&mut self, k: SessionKey) {
-        if !self.is_alive(k) {
+        let background = self
+            .state
+            .session(k)
+            .is_some_and(|s| s.status == SessionStatus::Background);
+        if !background && !self.is_alive(k) {
             self.watchers.remove(&k);
             return;
         }
-        if self.watchers.contains_key(&k) {
+        if self
+            .watchers
+            .get(&k)
+            .is_some_and(|(_, all)| *all == background)
+        {
             return;
         }
         let Some(id) = self.state.session(k).and_then(|s| s.session_id.clone()) else {
@@ -772,8 +812,9 @@ impl DeckApp {
             dir,
             self.events.tx.clone(),
             self.notifier.clone(),
+            background,
         );
-        self.watchers.insert(k, w);
+        self.watchers.insert(k, (w, background));
     }
 
     /// Sends a message now (with any pending `!` output in front of it).
@@ -832,6 +873,7 @@ impl DeckApp {
         let new_key = self.restart_with_current(
             k,
             "Conversation reloaded: it had new messages from the terminal",
+            false,
         );
         let target = new_key.unwrap_or(k);
         if let Some(q) = queue {
@@ -950,6 +992,7 @@ impl DeckApp {
         cfg.extra_dirs.clone_from(&launch.extra_dirs);
         cfg.effort.clone_from(&launch.effort);
         cfg.fork_at.clone_from(&launch.fork_at);
+        cfg.fork = launch.fork;
         cfg.model = Some(self.settings.model.clone());
         let mut n = NewSession::new(key, cwd);
         n.model = Some(self.settings.model.clone());
@@ -986,6 +1029,7 @@ impl DeckApp {
             h.kill();
         }
         self.state.remove_session(key);
+        self.watchers.remove(&key);
         self.md.remove(&key);
         self.drafts.remove(&key);
         self.queues.remove(&key);
@@ -1167,6 +1211,21 @@ impl DeckApp {
                         at: chrono::Local::now(),
                     });
                 }
+            }
+            Action::AskTakeOver(k) => self.confirm_takeover = Some(k),
+            Action::TakeOver(k) => {
+                self.confirm_takeover = None;
+                let Some(id) = self.state.session(k).and_then(|s| s.session_id.clone()) else {
+                    return;
+                };
+                let (tx, ctx) = (self.takeover_chan.tx.clone(), self.ctx.clone());
+                std::thread::spawn(move || {
+                    let _ = tx.send((k, session::stop_background_session(&id)));
+                    ctx.request_repaint();
+                });
+            }
+            Action::ForkBackground(k) => {
+                self.restart_with_current(k, "Resumed a copy of the background session", true);
             }
             Action::Interrupt(k) => {
                 if let Some(h) = self.handles.get(&k) {
@@ -1386,6 +1445,7 @@ impl eframe::App for DeckApp {
         diff::show(ui, self, &mut actions);
         chat::show(ui, self, &mut actions);
         sidebar::confirm_delete(ui.ctx(), self, &mut actions);
+        sidebar::confirm_takeover(ui.ctx(), self, &mut actions);
         settings::show(ui.ctx(), self);
         menu::about_window(ui.ctx(), &mut self.about_open);
 

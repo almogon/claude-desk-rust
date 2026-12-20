@@ -151,9 +151,13 @@ pub enum SessionEventKind {
     /// not killed by the client). `notice` is `Some` whenever the process
     /// ended on its own (exit code and last stderr lines, even for code 0), so
     /// the user can tell why a conversation closed.
+    /// `background` is true when the CLI refused to resume a session that is
+    /// running as a background session (see [`is_background_error`]); then
+    /// `error` and `notice` are `None`.
     Exited {
         error: Option<String>,
         notice: Option<String>,
+        background: bool,
     },
     /// New lines of the session's `.jsonl` written by another client (for
     /// example the interactive CLI in a terminal). See [`crate::terminal_sync`].
@@ -186,6 +190,8 @@ pub struct SessionConfig {
     /// With `resume`: fork the session at this message uuid (`--fork-session
     /// --resume-session-at`), so the conversation continues from that point.
     pub fork_at: Option<String>,
+    /// With `resume` and no `fork_at`: branch off a copy (`--fork-session`).
+    pub fork: bool,
 }
 
 impl SessionConfig {
@@ -200,6 +206,7 @@ impl SessionConfig {
             extra_dirs: Vec::new(),
             effort: None,
             fork_at: None,
+            fork: false,
         }
     }
 
@@ -235,6 +242,8 @@ impl SessionConfig {
             a.push("--fork-session".into());
             a.push("--resume-session-at".into());
             a.push(u.clone());
+        } else if self.resume.is_some() && self.fork {
+            a.push("--fork-session".into());
         }
         for d in &self.extra_dirs {
             a.push("--add-dir".into());
@@ -264,6 +273,56 @@ pub fn exit_notice(code: Option<i32>, stderr_tail: &[String]) -> String {
         msg.push_str(&stderr_tail.join(" | "));
     }
     msg
+}
+
+/// True if the CLI's stderr says the session to resume is running as a
+/// background session (`claude --bg`), which cannot be resumed from here.
+pub fn is_background_error(stderr: &[String]) -> bool {
+    stderr
+        .iter()
+        .any(|l| l.contains("running in the background"))
+}
+
+/// Runs `claude stop <first 8 chars of the id>`, which ends a background
+/// session but keeps its conversation. Blocks up to 30 s: call it from a
+/// worker thread. On failure returns the CLI's stderr.
+pub fn stop_background_session(session_id: &str) -> Result<(), String> {
+    let exe = resolve_claude().map_err(|e| e.to_string())?;
+    let short: String = session_id.chars().take(8).collect();
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("stop")
+        .arg(&short)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut err = String::new();
+                if let Some(mut s) = child.stderr.take() {
+                    let _ = std::io::Read::read_to_string(&mut s, &mut err);
+                }
+                return if status.success() {
+                    Ok(())
+                } else {
+                    Err(format!("claude stop {short} failed: {}", err.trim()))
+                };
+            }
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                return Err(format!("claude stop {short} timed out after 30 s"));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
 }
 
 /// Locates the `claude` executable: PATH first (via `which`), then
@@ -498,6 +557,14 @@ impl SessionHandle {
                     Ok(s) => {
                         let tail: Vec<String> =
                             stderr_tail.lock().unwrap().iter().cloned().collect();
+                        if !s.success() && is_background_error(&tail) {
+                            em.emit(SessionEventKind::Exited {
+                                error: None,
+                                notice: None,
+                                background: true,
+                            });
+                            return;
+                        }
                         let notice = exit_notice(s.code(), &tail);
                         let error = (!s.success()).then(|| {
                             let code = s
@@ -519,7 +586,11 @@ impl SessionHandle {
                     ),
                 }
             };
-            em.emit(SessionEventKind::Exited { error, notice });
+            em.emit(SessionEventKind::Exited {
+                error,
+                notice,
+                background: false,
+            });
         });
 
         emitter.emit(SessionEventKind::Spawned { pid });
@@ -703,4 +774,34 @@ pub fn run_usage_command(cwd: &Path) -> Result<String, SessionError> {
         }
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_the_background_session_error() {
+        let err = "Error: That session is running in the background (abcd1234). Run `claude attach abcd1234` to open it.";
+        assert!(is_background_error(&["x".into(), err.into()]));
+        assert!(!is_background_error(&["Error: something else".into()]));
+        assert!(!is_background_error(&[]));
+    }
+
+    #[test]
+    fn fork_without_uuid_adds_only_fork_session() {
+        let mut cfg = SessionConfig::new("C:\\work");
+        cfg.resume = Some("abc".into());
+        assert!(!cfg.args().contains(&"--fork-session".to_owned()));
+        cfg.fork = true;
+        let a = cfg.args();
+        assert!(a.contains(&"--fork-session".to_owned()));
+        assert!(!a.contains(&"--resume-session-at".to_owned()));
+        cfg.fork_at = Some("u1".into());
+        let a = cfg.args();
+        assert_eq!(a.iter().filter(|x| *x == "--fork-session").count(), 1);
+        assert!(a.contains(&"--resume-session-at".to_owned()));
+        cfg.resume = None;
+        assert!(!cfg.args().contains(&"--fork-session".to_owned()));
+    }
 }

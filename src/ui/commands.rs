@@ -149,6 +149,7 @@ impl DeckApp {
             dirs,
             Some(level.to_owned()),
             format!("Effort set to {level}"),
+            false,
         );
     }
 
@@ -181,6 +182,7 @@ impl DeckApp {
             dirs,
             effort,
             format!("Added {arg} to the allowed folders"),
+            false,
         );
     }
 
@@ -192,6 +194,7 @@ impl DeckApp {
         extra_dirs: Vec<PathBuf>,
         effort: Option<String>,
         note: String,
+        fork: bool,
     ) -> Option<SessionKey> {
         let s = self.state.session(k)?;
         if matches!(s.status, SessionStatus::Running) {
@@ -218,6 +221,7 @@ impl DeckApp {
             mode: s.mode.clone(),
             rewind_points: s.rewind_points.clone(),
             last_assistant_uuid: s.last_assistant_uuid.clone(),
+            fork,
             ..Launch::default()
         };
         let new_key = self.spawn_session_with(cwd, Some((id, title, items)), worktree, launch)?;
@@ -227,10 +231,15 @@ impl DeckApp {
     }
 
     /// [`Self::restart_with`] keeping the folders and effort of the session.
-    pub(super) fn restart_with_current(&mut self, k: SessionKey, note: &str) -> Option<SessionKey> {
+    pub(super) fn restart_with_current(
+        &mut self,
+        k: SessionKey,
+        note: &str,
+        fork: bool,
+    ) -> Option<SessionKey> {
         let s = self.state.session(k)?;
         let (dirs, effort) = (s.extra_dirs.clone(), s.effort.clone());
-        self.restart_with(k, dirs, effort, note.to_owned())
+        self.restart_with(k, dirs, effort, note.to_owned(), fork)
     }
 
     // -- /clear and /new --------------------------------------------------
@@ -361,6 +370,7 @@ impl DeckApp {
             rewind_points: s.rewind_points[..point].to_vec(),
             last_assistant_uuid: p.prev_uuid.clone(),
             fork_at: p.prev_uuid.clone(),
+            fork: false,
         };
         let resume = match (&p.prev_uuid, id) {
             (Some(_), Some(id)) => Some((id, title, kept)),

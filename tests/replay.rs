@@ -384,6 +384,7 @@ fn exit_marks_finished_and_groups() {
         SessionEventKind::Exited {
             error: Some("boom".into()),
             notice: None,
+            background: false,
         },
     ));
     let g = st.grouped();
@@ -400,6 +401,7 @@ fn clean_exit_still_leaves_a_note() {
         key,
         SessionEventKind::Exited {
             error: None,
+            background: false,
             notice: Some(claude_deck::session::exit_notice(
                 Some(0),
                 &["last words".to_owned()],
@@ -434,6 +436,54 @@ fn external_lines_join_the_transcript_and_flag_a_resync() {
         Item::UserText { text, external: true, .. } if text == "typed in the terminal"));
     assert!(matches!(&s.transcript[before + 1],
         Item::AssistantText { text, .. } if text == "answer"));
+}
+
+#[test]
+fn background_refusal_becomes_a_live_view() {
+    let key = SessionKey::new();
+    let mut st = AppState::new();
+    let mut n = NewSession::new(key, "C:\\work");
+    n.resume_session_id = Some("abcd1234-0000".into());
+    st.add_session(n);
+    st.apply(&ev(key, SessionEventKind::Spawned { pid: Some(1) }));
+    st.apply(&ev(
+        key,
+        SessionEventKind::Stderr(
+            "Error: That session is running in the background (abcd1234).".into(),
+        ),
+    ));
+    st.apply(&ev(
+        key,
+        SessionEventKind::Exited {
+            error: None,
+            notice: None,
+            background: true,
+        },
+    ));
+    let s = st.session(key).unwrap();
+    assert_eq!(s.status, SessionStatus::Background);
+    assert!(s.transcript.is_empty(), "no exit or stderr notes");
+    assert!(!s.is_working());
+
+    // Every line counts there, whatever its entrypoint, and nothing needs a resync.
+    let lines = vec![
+        serde_json::json!({"type":"assistant","entrypoint":"sdk-cli","uuid":"a1",
+            "message":{"role":"assistant","content":[{"type":"text","text":"working"}]}}),
+        serde_json::json!({"type":"user","entrypoint":"cli","uuid":"u1",
+            "message":{"role":"user","content":"hello"}}),
+    ];
+    st.apply(&ev(key, SessionEventKind::External(lines)));
+    let s = st.session(key).unwrap();
+    assert_eq!(s.transcript.len(), 2);
+    assert!(matches!(
+        &s.transcript[1],
+        Item::UserText {
+            external: false,
+            ..
+        }
+    ));
+    assert!(!s.external_pending);
+    assert_eq!(st.grouped().pending.len(), 1);
 }
 
 #[test]

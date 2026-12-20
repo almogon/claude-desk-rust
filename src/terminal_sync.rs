@@ -156,12 +156,15 @@ impl SessionWatcher {
     /// Starts watching `session_id` under `projects_dir`. If the file exists
     /// now, only what is appended later is reported (the rest is already in
     /// the transcript); a file that appears later is read from the start.
+    /// `all_lines` reports lines of every entrypoint (a background session has
+    /// no process of ours), otherwise only those written by other clients.
     pub fn start(
         key: SessionKey,
         session_id: String,
         projects_dir: PathBuf,
         tx: Sender<SessionEvent>,
         notify: Notifier,
+        all_lines: bool,
     ) -> SessionWatcher {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
@@ -182,7 +185,11 @@ impl SessionWatcher {
                     }
                     first = false;
                     if let Some(r) = &mut reader {
-                        let lines: Vec<Value> = r.poll().into_iter().filter(is_external).collect();
+                        let lines: Vec<Value> = r
+                            .poll()
+                            .into_iter()
+                            .filter(|l| all_lines || is_external(l))
+                            .collect();
                         if !lines.is_empty() {
                             let ev = SessionEvent {
                                 session_key: key,

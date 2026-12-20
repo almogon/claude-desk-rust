@@ -414,6 +414,7 @@ pub fn status_color(status: &SessionStatus) -> Color32 {
         SessionStatus::Pending(PendingReason::AwaitingInput) => blue(),
         SessionStatus::Finished { error: Some(_) } => red(),
         SessionStatus::Finished { error: None } => muted_color(),
+        SessionStatus::Background => teal(),
     }
 }
 
@@ -426,6 +427,7 @@ pub fn status_label(status: &SessionStatus) -> &'static str {
         SessionStatus::Pending(PendingReason::AwaitingInput) => "Waiting for your message",
         SessionStatus::Finished { error: Some(_) } => "Error",
         SessionStatus::Finished { error: None } => "Finished",
+        SessionStatus::Background => "Background",
     }
 }
 

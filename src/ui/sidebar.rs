@@ -103,7 +103,10 @@ fn group(
 }
 
 fn session_menu(ui: &mut Ui, s: &Session, actions: &mut Vec<Action>) {
-    let alive = !matches!(s.status, SessionStatus::Finished { .. });
+    let alive = !matches!(
+        s.status,
+        SessionStatus::Finished { .. } | SessionStatus::Background
+    );
     if ui.add_enabled(alive, egui::Button::new("Stop")).clicked() {
         actions.push(Action::Close(s.key));
         ui.close();
@@ -149,7 +152,10 @@ fn row(ui: &mut Ui, s: &Session, selected: bool, actions: &mut Vec<Action>) {
     } else {
         trunc(&s.title, 40)
     };
-    let sub = format!("{} · {}", short_dir(&s.cwd), s.updated_at.format("%H:%M"));
+    let mut sub = format!("{} · {}", short_dir(&s.cwd), s.updated_at.format("%H:%M"));
+    if s.status == SessionStatus::Background {
+        sub = format!("{} · {sub}", theme::status_label(&s.status));
+    }
     let clip = egui::Rect::from_min_max(
         rect.min + vec2(34.0, 0.0),
         rect.max - vec2(if hovered { 30.0 } else { 6.0 }, 0.0),
@@ -211,6 +217,44 @@ pub fn confirm_delete(ctx: &egui::Context, app: &mut DeckApp, actions: &mut Vec<
     });
     if cancel || modal.should_close() {
         app.confirm_delete = None;
+    }
+}
+
+/// Modal asking to confirm stopping a background session to resume it here.
+pub fn confirm_takeover(ctx: &egui::Context, app: &mut DeckApp, actions: &mut Vec<Action>) {
+    let Some(key) = app.confirm_takeover else {
+        return;
+    };
+    let short: String = app
+        .state
+        .session(key)
+        .and_then(|s| s.session_id.clone())
+        .unwrap_or_default()
+        .chars()
+        .take(8)
+        .collect();
+    let mut cancel = false;
+    let modal = egui::Modal::new(Id::NULL.with("confirm_takeover")).show(ctx, |ui| {
+        ui.set_max_width(380.0);
+        ui.label(theme::semibold("Take over this background session?"));
+        ui.add_space(4.0);
+        ui.label(theme::muted(format!(
+            "This stops the background session (claude stop {short}) and resumes it here. \
+             Anything it is doing now will be interrupted."
+        )));
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let go = egui::Button::new(RichText::new("Take over").color(bg())).fill(accent());
+            if ui.add(go).clicked() {
+                actions.push(Action::TakeOver(key));
+            }
+            if ui.button("Cancel").clicked() {
+                cancel = true;
+            }
+        });
+    });
+    if cancel || modal.should_close() {
+        app.confirm_takeover = None;
     }
 }
 
