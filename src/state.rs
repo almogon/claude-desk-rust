@@ -346,7 +346,12 @@ pub enum SessionStatus {
     Starting,
     Running,
     Pending(PendingReason),
-    Finished { error: Option<String> },
+    Finished {
+        error: Option<String>,
+    },
+    /// The conversation runs as a background session of the CLI (`claude
+    /// --bg`): there is no process of ours, the transcript is followed live.
+    Background,
 }
 
 /// UI grouping.
@@ -837,7 +842,7 @@ impl Session {
     pub fn group(&self) -> SessionGroup {
         match self.status {
             SessionStatus::Starting | SessionStatus::Running => SessionGroup::Running,
-            SessionStatus::Pending(_) => SessionGroup::Pending,
+            SessionStatus::Pending(_) | SessionStatus::Background => SessionGroup::Pending,
             SessionStatus::Finished { .. } => SessionGroup::Finished,
         }
     }
@@ -891,16 +896,21 @@ impl Session {
                 .and_then(Value::as_str)
                 .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
                 .map_or(now, |d| d.with_timezone(&Local));
+            // With no process of its own (background session) every line is
+            // shown as a normal one and there is nothing to resync.
+            let external = self.status != SessionStatus::Background;
             crate::history::push_line_items(
                 v,
                 at,
-                true,
+                external,
                 &mut self.transcript,
                 &mut first_prompt,
                 &mut None,
             );
-            self.external_activity = Some(now);
-            self.external_pending = true;
+            if external {
+                self.external_activity = Some(now);
+                self.external_pending = true;
+            }
         }
     }
 
@@ -1760,10 +1770,17 @@ impl AppState {
                     tracing::warn!(%error, %line, "unparsable CLI line");
                 }
                 SessionEventKind::Stderr(line) => {
-                    s.note(NoteKind::Error, line.clone(), now);
+                    // The background-session refusal gets its own status instead.
+                    if !crate::session::is_background_error(std::slice::from_ref(line)) {
+                        s.note(NoteKind::Error, line.clone(), now);
+                    }
                 }
                 SessionEventKind::External(lines) => s.apply_external(lines, now),
-                SessionEventKind::Exited { error, notice } => {
+                SessionEventKind::Exited {
+                    error,
+                    notice,
+                    background,
+                } => {
                     s.close_streaming();
                     s.outstanding_turns = 0;
                     for sub in &mut s.subagents {
@@ -1772,9 +1789,13 @@ impl AppState {
                             sub.ended_at.get_or_insert(now);
                         }
                     }
-                    s.status = SessionStatus::Finished {
-                        error: error.clone(),
-                    };
+                    if *background {
+                        s.status = SessionStatus::Background;
+                    } else {
+                        s.status = SessionStatus::Finished {
+                            error: error.clone(),
+                        };
+                    }
                     // An abnormal exit already carries the code and stderr tail.
                     match (error, notice) {
                         (Some(e), _) => s.note(NoteKind::Error, e.clone(), now),

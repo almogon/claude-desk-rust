@@ -409,6 +409,38 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, key: SessionKey, actions: &mut Vec<A
                 .inner_margin(Margin::symmetric(14, 10)),
         )
         .show(ui, |ui| {
+            if status == SessionStatus::Background {
+                reading_column(ui, |ui| {
+                    Frame::new()
+                        .fill(surface())
+                        .stroke(Stroke::new(1.0, line()))
+                        .corner_radius(R_CARD)
+                        .inner_margin(Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(theme::muted(
+                                    "This conversation is running in the background in Claude Code. Showing it live.",
+                                ));
+                                let take = egui::Button::new(
+                                    RichText::new("Take over here").color(bg()),
+                                )
+                                .fill(accent())
+                                .stroke(Stroke::NONE);
+                                if ui.add_enabled(has_id, take).clicked() {
+                                    actions.push(Action::AskTakeOver(key));
+                                }
+                                if ui
+                                    .add_enabled(has_id, egui::Button::new("Fork a copy"))
+                                    .clicked()
+                                {
+                                    actions.push(Action::ForkBackground(key));
+                                }
+                            });
+                        });
+                });
+                return;
+            }
             if !alive || matches!(status, SessionStatus::Finished { .. }) {
                 reading_column(ui, |ui| {
                     Frame::new()
