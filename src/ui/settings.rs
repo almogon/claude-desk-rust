@@ -403,6 +403,32 @@ fn token_rows() -> [(&'static str, Field, bool); 17] {
     ]
 }
 
+/// Small hex field next to a color button: applies a valid `#RRGGBB[AA]` on
+/// Enter or focus loss; an invalid text is drawn red and not applied.
+fn hex_edit(ui: &mut Ui, label: &str, color: &mut Color32) {
+    let id = ui.make_persistent_id(("hex_edit", label));
+    let mut buf: String = ui
+        .data(|d| d.get_temp(id))
+        .unwrap_or_else(|| color_hex(*color));
+    let valid = theme::parse_hex(&buf).is_some();
+    let r = ui.add(
+        egui::TextEdit::singleline(&mut buf)
+            .desired_width(80.0)
+            .font(egui::TextStyle::Small)
+            .text_color(if valid { text() } else { red() }),
+    );
+    if r.lost_focus() {
+        if let Some(c) = theme::parse_hex(&buf) {
+            *color = c;
+        }
+        ui.data_mut(|d| d.remove::<String>(id));
+    } else if r.has_focus() {
+        ui.data_mut(|d| d.insert_temp(id, buf));
+    } else {
+        ui.data_mut(|d| d.remove::<String>(id));
+    }
+}
+
 fn select_theme(ctx: &Context, app: &mut DeckApp, name: &str) {
     app.settings.theme = name.to_owned();
     theme::set_palette(ctx, theme::resolve_theme(name, &app.settings.custom_themes));
@@ -463,7 +489,7 @@ fn theme_editor(ui: &mut Ui, ctx: &Context, app: &mut DeckApp, st: &mut Settings
                     Alpha::Opaque
                 };
                 color_edit_button_srgba(ui, field(&mut p), mode);
-                ui.label(RichText::new(color_hex(*field(&mut p))).small().monospace());
+                hex_edit(ui, label, field(&mut p));
                 ui.end_row();
             }
         });

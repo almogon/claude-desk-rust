@@ -103,6 +103,10 @@ pub fn about_window(ctx: &egui::Context, open: &mut bool) {
     if !*open {
         return;
     }
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        *open = false;
+        return;
+    }
     egui::Window::new("About claude-deck")
         .open(open)
         .collapsible(false)

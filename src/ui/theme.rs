@@ -123,6 +123,11 @@ pub fn color_hex(c: Color32) -> String {
     hex_color::to_hex(c)
 }
 
+/// Parses `#RRGGBB` or `#RRGGBBAA` (surrounding spaces allowed).
+pub fn parse_hex(s: &str) -> Option<Color32> {
+    hex_color::from_hex(s.trim())
+}
+
 pub fn is_preset(name: &str) -> bool {
     presets().iter().any(|(n, _)| *n == name)
 }
@@ -604,6 +609,16 @@ mod tests {
         assert_eq!(reset_palette(&custom[0]), Palette::light_base());
         custom[0].base = None;
         assert_eq!(reset_palette(&custom[0]), Palette::dark_base());
+    }
+
+    #[test]
+    fn parse_hex_accepts_both_forms_and_round_trips() {
+        assert_eq!(parse_hex(" #112233 "), Some(rgb(0x112233)));
+        let c = parse_hex("#11223344").unwrap();
+        assert_eq!(color_hex(c), "#11223344");
+        assert_eq!(parse_hex("#12"), None);
+        assert_eq!(parse_hex("#12345g"), None);
+        assert_eq!(parse_hex(""), None);
     }
 
     #[test]

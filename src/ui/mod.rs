@@ -1233,9 +1233,12 @@ impl DeckApp {
         {
             s.view_start = s.transcript.len();
         }
+        // Settings, About and the menu own Esc while open (they close on it).
+        let overlay =
+            self.settings_open.is_some() || self.about_open || egui::Popup::is_any_open(ctx);
         // Esc with an empty box and queued messages takes them back (no interrupt).
         if let Some(k) = self.active_key()
-            && !input::popup_open(ctx)
+            && !(overlay || input::popup_open(ctx))
             && self.queues.get(&k).is_some_and(|q| !q.is_empty())
             && self.drafts.get(&k).is_none_or(|d| d.text.trim().is_empty())
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
@@ -1248,7 +1251,7 @@ impl DeckApp {
                 .state
                 .session(k)
                 .is_some_and(|s| s.status == SessionStatus::Running)
-            && !input::popup_open(ctx)
+            && !(overlay || input::popup_open(ctx))
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
         {
             actions.push(Action::Interrupt(k));
@@ -1258,7 +1261,7 @@ impl DeckApp {
         if let Some(k) = self.active_key()
             && self.is_alive(k)
             && self.picker.is_none()
-            && !input::popup_open(ctx)
+            && !(overlay || input::popup_open(ctx))
             && self.queues.get(&k).is_none_or(Vec::is_empty)
             && self
                 .drafts
