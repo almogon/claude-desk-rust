@@ -434,6 +434,17 @@ pub fn tint(c: Color32, alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha)
 }
 
+/// Lucida Console from the Windows fonts folder, if present.
+fn system_console_font() -> Option<Vec<u8>> {
+    let windir = std::env::var_os("WINDIR")?;
+    std::fs::read(
+        std::path::Path::new(&windir)
+            .join("Fonts")
+            .join("lucon.ttf"),
+    )
+    .ok()
+}
+
 fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     let mut add = |name: &str, bytes: &'static [u8]| {
@@ -471,6 +482,22 @@ fn install_fonts(ctx: &egui::Context) {
         .entry(FontFamily::Proportional)
         .or_default()
         .insert(0, "plex-mono".to_owned());
+    // Same face as the Git Bash console (mintty's default font, Lucida
+    // Console). It ships with Windows and is not redistributable, so it is read
+    // from the system at runtime; Plex Mono stays as fallback (other systems,
+    // glyphs it lacks such as ● ⎿ ✻).
+    if let Some(bytes) = system_console_font() {
+        fonts
+            .font_data
+            .insert("console".to_owned(), FontData::from_owned(bytes).into());
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
+            fonts
+                .families
+                .entry(family)
+                .or_default()
+                .insert(0, "console".to_owned());
+        }
+    }
     let mut semi = vec!["plex-sans-semibold".to_owned()];
     semi.extend(
         fonts
