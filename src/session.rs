@@ -136,6 +136,8 @@ pub enum SessionEventKind {
     InterruptRequested,
     /// The client sent the `initialize` control request (to get slash commands).
     InitializeRequested { request_id: String },
+    /// The client asked for the context usage breakdown (`get_context_usage`).
+    ContextRequested { request_id: String },
     /// The read guard denied a tool call (answered in-process, never shown as
     /// a permission request).
     ReadBlocked { tool: String, reason: String },
@@ -169,6 +171,13 @@ pub struct SessionConfig {
     pub resume: Option<String>,
     /// Override of the `claude` executable (defaults to [`resolve_claude`]).
     pub claude_path: Option<PathBuf>,
+    /// Extra folders the CLI may access (`--add-dir`).
+    pub extra_dirs: Vec<PathBuf>,
+    /// Optional `--effort` level.
+    pub effort: Option<String>,
+    /// With `resume`: fork the session at this message uuid (`--fork-session
+    /// --resume-session-at`), so the conversation continues from that point.
+    pub fork_at: Option<String>,
 }
 
 impl SessionConfig {
@@ -180,6 +189,9 @@ impl SessionConfig {
             model: None,
             resume: None,
             claude_path: None,
+            extra_dirs: Vec::new(),
+            effort: None,
+            fork_at: None,
         }
     }
 
@@ -208,6 +220,21 @@ impl SessionConfig {
         if let Some(r) = &self.resume {
             a.push("--resume".into());
             a.push(r.clone());
+        }
+        if self.resume.is_some()
+            && let Some(u) = &self.fork_at
+        {
+            a.push("--fork-session".into());
+            a.push("--resume-session-at".into());
+            a.push(u.clone());
+        }
+        for d in &self.extra_dirs {
+            a.push("--add-dir".into());
+            a.push(d.display().to_string());
+        }
+        if let Some(e) = &self.effort {
+            a.push("--effort".into());
+            a.push(e.clone());
         }
         // Enables the task-list tools. `None` = no cache yet or CLI updated:
         // spawn without `--tools` so `system/init` teaches us the built-in set.
@@ -526,6 +553,28 @@ impl SessionHandle {
         Ok(())
     }
 
+    /// Like the two methods above, but `prefix` (e.g. `!` command output) is sent
+    /// to the CLI in front of `text` without being shown in the transcript.
+    pub fn send_user_message_prefixed(
+        &self,
+        prefix: &str,
+        text: &str,
+        attachments: &[Attachment],
+    ) -> Result<(), SessionError> {
+        let wire = format!("{prefix}{text}");
+        let line = if attachments.is_empty() {
+            user_message_line(&wire)
+        } else {
+            user_message_blocks_line(&wire, attachments)
+        };
+        self.send_line(line)?;
+        self.emitter.emit(SessionEventKind::UserSent {
+            text: text.to_owned(),
+            attachments: attachments.iter().map(Attachment::summary).collect(),
+        });
+        Ok(())
+    }
+
     /// Sends a user message whose content is an array of blocks (images,
     /// pasted texts, then the user's text).
     pub fn send_user_message_blocks(
@@ -570,6 +619,15 @@ impl SessionHandle {
             .map(|_| ())
     }
 
+    /// Asks the CLI for its context usage breakdown; the answer arrives as a
+    /// `control_response` matching the id of the emitted `ContextRequested`.
+    pub fn request_context_usage(&self) -> Result<(), SessionError> {
+        let request_id = self.send_control(json!({"subtype":"get_context_usage"}))?;
+        self.emitter
+            .emit(SessionEventKind::ContextRequested { request_id });
+        Ok(())
+    }
+
     /// Changes the permission mode (takes effect immediately).
     pub fn set_permission_mode(&self, mode: PermissionMode) -> Result<(), SessionError> {
         self.send_control(json!({"subtype":"set_permission_mode","mode":mode.as_str()}))
@@ -608,9 +666,7 @@ pub fn run_usage_command(cwd: &Path) -> Result<String, SessionError> {
         cmd.creation_flags(0x0800_0000);
         let out = tokio::time::timeout(Duration::from_secs(60), cmd.output())
             .await
-            .map_err(|_| {
-                SessionError::Command("timed out running /usage".into())
-            })?
+            .map_err(|_| SessionError::Command("timed out running /usage".into()))?
             .map_err(|e| SessionError::Spawn(e.to_string()))?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);

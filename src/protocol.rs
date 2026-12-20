@@ -125,14 +125,50 @@ impl Attachment {
     pub fn summary(&self) -> AttachmentSummary {
         AttachmentSummary {
             label: self.label(),
+            thumb: match self {
+                Attachment::Image { id, png, .. } => make_thumbnail(*id, png),
+                Attachment::PastedText { .. } => None,
+            },
         }
     }
 }
 
-/// Transcript-side description of an attachment (no payload).
+/// Height of the in-memory thumbnails shown in the chat.
+const THUMB_HEIGHT: u32 = 120;
+
+/// Small PNG copy of an image, kept only in memory (never persisted).
+fn make_thumbnail(id: u64, png: &[u8]) -> Option<Thumbnail> {
+    let img = image::load_from_memory(png).ok()?;
+    let img = if img.height() > THUMB_HEIGHT {
+        img.resize(
+            u32::MAX,
+            THUMB_HEIGHT,
+            image::imageops::FilterType::Triangle,
+        )
+    } else {
+        img
+    };
+    let mut buf = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+        .ok()?;
+    Some(Thumbnail {
+        id,
+        png: std::sync::Arc::from(buf),
+    })
+}
+
+/// Reduced copy of an attached image (PNG bytes), in memory only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Thumbnail {
+    pub id: u64,
+    pub png: std::sync::Arc<[u8]>,
+}
+
+/// Transcript-side description of an attachment (label and optional thumbnail).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttachmentSummary {
     pub label: String,
+    pub thumb: Option<Thumbnail>,
 }
 
 /// Builds the JSON line for a user message with attachments: `content` is an
@@ -578,13 +614,32 @@ pub struct StreamEvent {
 /// The inner raw SSE event.
 #[derive(Debug, Clone)]
 pub enum StreamKind {
-    MessageStart { model: Option<String> },
-    BlockStart { index: u32, block: ContentBlock },
-    TextDelta { index: u32, text: String },
-    InputJsonDelta { index: u32, partial_json: String },
-    ThinkingDelta { index: u32 },
-    BlockStop { index: u32 },
-    MessageDelta { stop_reason: Option<String> },
+    MessageStart {
+        model: Option<String>,
+    },
+    BlockStart {
+        index: u32,
+        block: ContentBlock,
+    },
+    TextDelta {
+        index: u32,
+        text: String,
+    },
+    InputJsonDelta {
+        index: u32,
+        partial_json: String,
+    },
+    ThinkingDelta {
+        index: u32,
+        chars: usize,
+        text: String,
+    },
+    BlockStop {
+        index: u32,
+    },
+    MessageDelta {
+        stop_reason: Option<String>,
+    },
     MessageStop,
     Other(Value),
 }
@@ -616,7 +671,14 @@ impl StreamEvent {
                         index,
                         partial_json: get_str(&d, "partial_json").unwrap_or_default(),
                     },
-                    Some("thinking_delta") => StreamKind::ThinkingDelta { index },
+                    Some("thinking_delta") => {
+                        let text = get_str(&d, "thinking").unwrap_or_default();
+                        StreamKind::ThinkingDelta {
+                            index,
+                            chars: text.chars().count(),
+                            text,
+                        }
+                    }
                     _ => StreamKind::Other(ev),
                 }
             }
@@ -642,6 +704,8 @@ pub struct AssistantMessage {
     pub message_id: Option<String>,
     pub content: Vec<ContentBlock>,
     pub usage: Usage,
+    /// Event uuid (used by `--resume-session-at` to rewind).
+    pub uuid: Option<String>,
     pub session_id: Option<String>,
     /// Set for messages of a subagent: the `Agent` tool_use id.
     pub parent_tool_use_id: Option<String>,
@@ -654,6 +718,7 @@ impl AssistantMessage {
         AssistantMessage {
             model: msg.and_then(|m| get_str(m, "model")),
             message_id: msg.and_then(|m| get_str(m, "id")),
+            uuid: get_str(v, "uuid"),
             content: parse_content(msg.and_then(|m| m.get("content"))),
             usage: Usage::from_value(msg.and_then(|m| m.get("usage"))),
             session_id: get_str(v, "session_id"),
@@ -851,6 +916,21 @@ impl ControlResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thinking_delta_carries_text() {
+        let line = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm ok"}}}"#;
+        let Incoming::StreamEvent(se) = Incoming::parse_line(line).unwrap() else {
+            panic!("expected stream event");
+        };
+        match se.kind {
+            StreamKind::ThinkingDelta { text, chars, .. } => {
+                assert_eq!(text, "hmm ok");
+                assert_eq!(chars, 6);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
 
     #[test]
     fn unknown_types_are_tolerated() {

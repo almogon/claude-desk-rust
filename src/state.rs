@@ -27,6 +27,10 @@ pub enum NoteKind {
     System,
     Info,
     Error,
+    /// Conversation compacted (`system/compact_boundary`); drawn as a separator.
+    Compact,
+    /// Hook output; only shown in verbose mode.
+    Hook,
 }
 
 /// Summary of a finished turn (from `result`).
@@ -100,6 +104,11 @@ pub enum Item {
         text: String,
         finalized: bool,
     },
+    /// Model reasoning (`thinking` block). `finalized == false` while streaming.
+    Thinking {
+        text: String,
+        finalized: bool,
+    },
     ToolUse {
         id: String,
         name: String,
@@ -108,6 +117,14 @@ pub enum Item {
         result: Option<(String, bool)>,
     },
     PermissionRequest(PermissionItem),
+    /// Output of the native `/context` command.
+    Context(ContextInfo),
+    /// Local `!` shell command and its output (not part of the CLI transcript).
+    Shell {
+        command: String,
+        output: String,
+        failed: bool,
+    },
     Note {
         kind: NoteKind,
         text: String,
@@ -333,11 +350,11 @@ pub enum SessionStatus {
 /// UI grouping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionGroup {
-    /// "Corriendo"
+    /// "Running"
     Running,
-    /// "Pendientes"
+    /// "Pending"
     Pending,
-    /// "Terminadas"
+    /// "Finished"
     Finished,
 }
 
@@ -357,6 +374,13 @@ pub struct NewSession {
     pub transcript: Vec<Item>,
     /// Git worktree this conversation runs in (its path is `cwd`).
     pub worktree: Option<WorktreeInfo>,
+    /// Extra folders (`--add-dir`).
+    pub extra_dirs: Vec<std::path::PathBuf>,
+    /// `--effort` level.
+    pub effort: Option<String>,
+    /// Rewind points carried over from the previous process of this conversation.
+    pub rewind_points: Vec<RewindPoint>,
+    pub last_assistant_uuid: Option<String>,
 }
 
 impl NewSession {
@@ -371,6 +395,10 @@ impl NewSession {
             title: None,
             transcript: Vec::new(),
             worktree: None,
+            extra_dirs: Vec::new(),
+            effort: None,
+            rewind_points: Vec::new(),
+            last_assistant_uuid: None,
         }
     }
 }
@@ -405,6 +433,177 @@ pub struct Session {
     last_total_cost: Option<f64>,
     /// Item index of the assistant text currently streaming.
     streaming_text: Option<usize>,
+    /// Item index of the thinking block currently streaming.
+    streaming_thinking: Option<usize>,
+    /// When the current turn started (user message sent).
+    pub turn_started_at: Option<std::time::Instant>,
+    /// Characters streamed (text and thinking) since the turn started.
+    pub streamed_chars: usize,
+    /// Context tokens used by the last main-thread assistant message.
+    pub last_context_tokens: u64,
+    /// Ctrl+L: the view starts at this transcript index (nothing is deleted).
+    pub view_start: usize,
+    /// Extra folders passed with `--add-dir` (kept across restarts).
+    pub extra_dirs: Vec<std::path::PathBuf>,
+    /// `--effort` level, if set.
+    pub effort: Option<String>,
+    /// Request id of the pending `get_context_usage` control request.
+    pub context_request: Option<String>,
+    /// Messages the conversation can be rewound to, oldest first.
+    pub rewind_points: Vec<RewindPoint>,
+    /// Uuid of the last main-thread assistant message.
+    pub last_assistant_uuid: Option<String>,
+    /// Version of the CLI (from `system/init`).
+    pub cli_version: Option<String>,
+}
+
+/// Transcript note for a `system/*` subtype that has no dedicated variant.
+/// Tolerant: only the subtype has to match, every other field is optional.
+pub fn system_note(subtype: &str, raw: &Value) -> Option<(NoteKind, String)> {
+    let s = |k: &str| raw.get(k).and_then(Value::as_str).filter(|v| !v.is_empty());
+    if subtype == "compact_boundary" {
+        return Some((
+            NoteKind::Compact,
+            "Conversation compacted · ctrl+o for history".to_owned(),
+        ));
+    }
+    if subtype.starts_with("hook") {
+        let name = s("hook_name").or_else(|| s("hook_event")).unwrap_or("hook");
+        let output = s("output")
+            .or_else(|| s("stdout"))
+            .or_else(|| s("stderr"))
+            .unwrap_or("");
+        let one_line = output.split_whitespace().collect::<Vec<_>>().join(" ");
+        let failed = s("outcome") == Some("error")
+            || raw
+                .get("exit_code")
+                .and_then(Value::as_i64)
+                .is_some_and(|c| c != 0)
+            || one_line.to_lowercase().contains("error");
+        let text = if one_line.is_empty() {
+            format!("hook {name}")
+        } else {
+            format!("hook {name}: {}", truncate_title(&one_line, 160))
+        };
+        let kind = if failed {
+            NoteKind::Error
+        } else {
+            NoteKind::Hook
+        };
+        return Some((kind, text));
+    }
+    None
+}
+
+/// A user message the conversation can be rewound to (Esc Esc).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RewindPoint {
+    /// Index of the `UserText` in the transcript.
+    pub item_index: usize,
+    /// Uuid of the assistant message right before it (`None` for the very first message).
+    pub prev_uuid: Option<String>,
+}
+
+/// Context window in tokens: 1M for `[1m]` models, 200k otherwise.
+pub fn context_window(model: Option<&str>) -> u64 {
+    if model.is_some_and(|m| m.contains("[1m]")) {
+        1_000_000
+    } else {
+        200_000
+    }
+}
+
+/// Percentage of context left until auto-compact (92% of the window).
+pub fn context_left_percent(model: Option<&str>, used: u64) -> f64 {
+    let threshold = context_window(model) as f64 * 0.92;
+    ((threshold - used as f64) / threshold * 100.0).max(0.0)
+}
+
+/// One slice of the context window (`system_prompt`, `messages`, ...).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContextCategory {
+    pub name: String,
+    pub tokens: u64,
+    /// `used`, `deferred`, `buffer` or `free`.
+    pub kind: String,
+}
+
+/// Result of `/context`: how full the context window is.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContextInfo {
+    pub model: Option<String>,
+    pub total: u64,
+    pub max: u64,
+    /// Empty when only the estimate from the last assistant message is known.
+    pub categories: Vec<ContextCategory>,
+    pub auto_threshold: Option<u64>,
+}
+
+impl ContextInfo {
+    /// Share of the window in use, `0.0..=100.0`.
+    pub fn percent_used(&self) -> f64 {
+        if self.max == 0 {
+            0.0
+        } else {
+            (self.total as f64 / self.max as f64 * 100.0).min(100.0)
+        }
+    }
+
+    /// Percentage left until auto-compact kicks in.
+    pub fn left_until_compact(&self) -> f64 {
+        let thr = self
+            .auto_threshold
+            .map_or(self.max as f64 * 0.92, |t| t as f64);
+        if thr <= 0.0 {
+            0.0
+        } else {
+            ((thr - self.total as f64) / thr * 100.0).max(0.0)
+        }
+    }
+}
+
+/// Estimate without the CLI breakdown (model window and last known usage).
+pub fn simple_context(model: Option<&str>, used: u64) -> ContextInfo {
+    ContextInfo {
+        model: model.map(str::to_owned),
+        total: used,
+        max: context_window(model),
+        categories: Vec::new(),
+        auto_threshold: None,
+    }
+}
+
+/// Parses the payload of a `get_context_usage` control response. Tolerant:
+/// only `totalTokens` and `maxTokens` are required.
+pub fn parse_context_usage(v: &Value) -> Option<ContextInfo> {
+    let total = v.get("totalTokens")?.as_u64()?;
+    let max = v.get("maxTokens")?.as_u64()?;
+    let categories = v
+        .get("categories")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|c| {
+                    Some(ContextCategory {
+                        name: c.get("name")?.as_str()?.to_owned(),
+                        tokens: c.get("tokens")?.as_u64()?,
+                        kind: c
+                            .get("kind")
+                            .and_then(Value::as_str)
+                            .unwrap_or("used")
+                            .to_owned(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(ContextInfo {
+        model: v.get("model").and_then(Value::as_str).map(str::to_owned),
+        total,
+        max,
+        categories,
+        auto_threshold: v.get("autoCompactThreshold").and_then(Value::as_u64),
+    })
 }
 
 const TITLE_MAX: usize = 60;
@@ -530,6 +729,17 @@ impl Session {
             outstanding_turns: 0,
             last_total_cost: None,
             streaming_text: None,
+            streaming_thinking: None,
+            turn_started_at: None,
+            streamed_chars: 0,
+            last_context_tokens: 0,
+            view_start: 0,
+            extra_dirs: n.extra_dirs,
+            effort: n.effort,
+            context_request: None,
+            rewind_points: n.rewind_points,
+            last_assistant_uuid: n.last_assistant_uuid,
+            cli_version: None,
         }
     }
 
@@ -614,7 +824,7 @@ impl Session {
         list.into_iter().map(|(_, t)| t).collect()
     }
 
-    /// Group for the Corriendo / Pendientes / Terminadas lists.
+    /// Group for the Running / Pending / Finished lists.
     pub fn group(&self) -> SessionGroup {
         match self.status {
             SessionStatus::Starting | SessionStatus::Running => SessionGroup::Running,
@@ -640,6 +850,17 @@ impl Session {
         matches!(self.status, SessionStatus::Finished { .. })
     }
 
+    /// True only while a turn is actually in progress. A freshly spawned or
+    /// resumed process sits in `Starting` until the first message, and that
+    /// idle wait must not show the working indicator.
+    pub fn is_working(&self) -> bool {
+        match self.status {
+            SessionStatus::Running => true,
+            SessionStatus::Starting => self.outstanding_turns > 0,
+            _ => false,
+        }
+    }
+
     fn note(&mut self, kind: NoteKind, text: String, now: DateTime<Local>) {
         self.transcript.push(Item::Note {
             kind,
@@ -652,6 +873,14 @@ impl Session {
 
     /// Closes the currently streaming text (if any), dropping it if empty.
     fn close_streaming(&mut self) {
+        if let Some(i) = self.streaming_thinking.take()
+            && let Some(Item::Thinking { text, finalized }) = self.transcript.get_mut(i)
+        {
+            *finalized = true;
+            if text.is_empty() && i + 1 == self.transcript.len() {
+                self.transcript.pop();
+            }
+        }
         if let Some(i) = self.streaming_text.take()
             && let Some(Item::AssistantText { text, finalized }) = self.transcript.get_mut(i)
         {
@@ -680,6 +909,57 @@ impl Session {
         }
     }
 
+    fn thinking_delta(&mut self, delta: &str) {
+        let idx = match self.streaming_thinking {
+            Some(i) if matches!(self.transcript.get(i), Some(Item::Thinking { .. })) => i,
+            _ => {
+                self.transcript.push(Item::Thinking {
+                    text: String::new(),
+                    finalized: false,
+                });
+                let i = self.transcript.len() - 1;
+                self.streaming_thinking = Some(i);
+                i
+            }
+        };
+        if let Item::Thinking { text, .. } = &mut self.transcript[idx] {
+            text.push_str(delta);
+        }
+    }
+
+    /// A complete thinking block arrived: replace/finalize the streamed item,
+    /// or append a new one when nothing was streaming. Empty (redacted)
+    /// blocks are not shown.
+    fn finalize_thinking(&mut self, full: &str) {
+        let streamed = self.streaming_thinking.take().or_else(|| {
+            // The stream may already have been closed: reuse the last item if it matches.
+            match self.transcript.last() {
+                Some(Item::Thinking { text, .. })
+                    if !text.is_empty()
+                        && (full.starts_with(text.as_str()) || text.starts_with(full)) =>
+                {
+                    Some(self.transcript.len() - 1)
+                }
+                _ => None,
+            }
+        });
+        if let Some(i) = streamed
+            && let Some(Item::Thinking { text, finalized }) = self.transcript.get_mut(i)
+        {
+            if !full.is_empty() {
+                *text = full.to_owned();
+            }
+            *finalized = true;
+            return;
+        }
+        if !full.is_empty() {
+            self.transcript.push(Item::Thinking {
+                text: full.to_owned(),
+                finalized: true,
+            });
+        }
+    }
+
     /// A complete text block arrived: replace/finalize the streamed item, or
     /// append a new finalized one when nothing was streaming.
     fn finalize_text(&mut self, full: &str) {
@@ -703,6 +983,9 @@ impl Session {
             Incoming::Init(i) => {
                 if let Some(id) = &i.session_id {
                     self.session_id = Some(id.clone());
+                }
+                if i.claude_code_version.is_some() {
+                    self.cli_version.clone_from(&i.claude_code_version);
                 }
                 if let Some(m) = &i.permission_mode {
                     self.mode = Some(m.clone());
@@ -740,7 +1023,13 @@ impl Session {
                 self.note(NoteKind::System, text, now);
             }
             Incoming::Task(t) => self.apply_task(t, now),
-            Incoming::OtherSystem { .. } | Incoming::Unknown(_) => {}
+            Incoming::OtherSystem { subtype, raw } => {
+                if let Some((kind, text)) = system_note(subtype, raw) {
+                    self.close_streaming();
+                    self.note(kind, text, now);
+                }
+            }
+            Incoming::Unknown(_) => {}
             Incoming::StreamEvent(se) => {
                 if se.parent_tool_use_id.is_some() {
                     return; // subagent partials are not rendered
@@ -757,8 +1046,18 @@ impl Session {
                         if matches!(block, ContentBlock::Text(_)) {
                             self.stream_delta("");
                         }
+                        if matches!(block, ContentBlock::Thinking(_)) {
+                            self.thinking_delta("");
+                        }
                     }
-                    StreamKind::TextDelta { text, .. } => self.stream_delta(text),
+                    StreamKind::TextDelta { text, .. } => {
+                        self.streamed_chars += text.chars().count();
+                        self.stream_delta(text);
+                    }
+                    StreamKind::ThinkingDelta { chars, text, .. } => {
+                        self.streamed_chars += chars;
+                        self.thinking_delta(text);
+                    }
                     StreamKind::BlockStop { .. } | StreamKind::MessageStop => {
                         self.close_streaming()
                     }
@@ -778,6 +1077,18 @@ impl Session {
                 }
             }
             Incoming::ControlResponse(cr) => {
+                if self.context_request.as_deref() == Some(cr.request_id.as_str()) {
+                    self.context_request = None;
+                    let info = cr
+                        .ok
+                        .then(|| parse_context_usage(&cr.response))
+                        .flatten()
+                        .unwrap_or_else(|| {
+                            simple_context(self.model.as_deref(), self.last_context_tokens)
+                        });
+                    self.transcript.push(Item::Context(info));
+                    return;
+                }
                 let is_init = self.initialize_request.as_deref() == Some(cr.request_id.as_str());
                 if is_init {
                     self.initialize_request = None;
@@ -796,10 +1107,7 @@ impl Session {
                         self.mode = Some(m.to_owned());
                     }
                 } else if !is_init {
-                    let err = cr
-                        .error
-                        .clone()
-                        .unwrap_or_else(|| "unknown error".into());
+                    let err = cr.error.clone().unwrap_or_else(|| "unknown error".into());
                     self.note(
                         NoteKind::Error,
                         format!("Claude Code rejected a control request: {err}"),
@@ -909,6 +1217,14 @@ impl Session {
         if let Some(m) = &a.model {
             self.set_real_model(m);
         }
+        if let Some(u) = &a.uuid {
+            self.last_assistant_uuid = Some(u.clone());
+        }
+        let u = &a.usage;
+        let ctx = u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens;
+        if ctx > 0 {
+            self.last_context_tokens = ctx;
+        }
         if self.session_id.is_none() {
             self.session_id = a.session_id.clone();
         }
@@ -921,6 +1237,7 @@ impl Session {
                         self.finalize_text(t);
                     }
                 }
+                ContentBlock::Thinking(t) => self.finalize_thinking(t),
                 ContentBlock::ToolUse { id, name, input } => {
                     self.close_streaming();
                     push_tool_use(&mut self.transcript, id, name, input);
@@ -1216,6 +1533,10 @@ pub struct AppState {
     day_usage: Option<DayUsage>,
     rate_limits: RateLimits,
     usage_text: Option<UsageText>,
+    /// Ctrl+O: tool results and thinking shown expanded.
+    pub verbose_transcript: bool,
+    /// Ctrl+T: task list hidden.
+    pub hide_todos: bool,
 }
 
 impl AppState {
@@ -1259,7 +1580,7 @@ impl AppState {
         Some(&mut self.sessions[i])
     }
 
-    /// Sessions grouped as Corriendo / Pendientes / Terminadas.
+    /// Sessions grouped as Running / Pending / Finished.
     pub fn grouped(&self) -> Grouped<'_> {
         let mut g = Grouped::default();
         for s in &self.sessions {
@@ -1339,7 +1660,13 @@ impl AppState {
                         at: now,
                         attachments: attachments.clone(),
                     });
+                    s.rewind_points.push(RewindPoint {
+                        item_index: s.transcript.len() - 1,
+                        prev_uuid: s.last_assistant_uuid.clone(),
+                    });
                     s.outstanding_turns += 1;
+                    s.turn_started_at = Some(std::time::Instant::now());
+                    s.streamed_chars = 0;
                     if !s.is_finished()
                         && !matches!(s.status, SessionStatus::Pending(PendingReason::Permission))
                     {
@@ -1352,6 +1679,9 @@ impl AppState {
                 } => s.resolve_permission(request_id, *allowed),
                 SessionEventKind::InitializeRequested { request_id } => {
                     s.initialize_request = Some(request_id.clone());
+                }
+                SessionEventKind::ContextRequested { request_id } => {
+                    s.context_request = Some(request_id.clone());
                 }
                 SessionEventKind::ReadBlocked { reason, .. } => {
                     let r: String = reason.chars().take(200).collect();
@@ -1508,6 +1838,112 @@ mod command_tests {
     fn case_insensitive() {
         let cmds = vec![cmd("Compact", &[], false)];
         assert_eq!(filter_commands(&cmds, "COMP", 5).len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod context_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn context_usage_fixture_parses() {
+        let raw = include_str!("../tests/fixtures/get_context_usage.jsonl");
+        let v: Value = serde_json::from_str(raw).unwrap();
+        let info = parse_context_usage(&v["response"]["response"]).unwrap();
+        assert!(info.max >= info.total);
+        assert!(info.categories.iter().any(|c| c.kind == "free"));
+        assert!(info.left_until_compact() > 0.0);
+        assert!(parse_context_usage(&json!({"nope": 1})).is_none());
+        let simple = simple_context(Some("claude-x"), 100_000);
+        assert_eq!(simple.max, 200_000);
+        assert!((simple.percent_used() - 50.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn user_messages_become_rewind_points() {
+        use crate::session::{SessionEvent, SessionEventKind};
+        let mut st = AppState::new();
+        let key = SessionKey(7);
+        st.add_session(NewSession::new(key, "C:\\work"));
+        st.session_mut(key).unwrap().last_assistant_uuid = Some("u1".into());
+        st.apply(&SessionEvent {
+            session_key: key,
+            kind: SessionEventKind::UserSent {
+                text: "hi".into(),
+                attachments: Vec::new(),
+            },
+        });
+        let s = st.session(key).unwrap();
+        assert_eq!(
+            s.rewind_points,
+            vec![RewindPoint {
+                item_index: 0,
+                prev_uuid: Some("u1".into())
+            }]
+        );
+    }
+
+    #[test]
+    fn fork_flags_need_a_resume() {
+        let mut cfg = crate::session::SessionConfig::new("C:\\work");
+        cfg.fork_at = Some("abc".into());
+        assert!(!cfg.args().contains(&"--fork-session".to_owned()));
+        cfg.resume = Some("sid".into());
+        let a = cfg.args();
+        let i = a.iter().position(|x| x == "--resume-session-at").unwrap();
+        assert_eq!(a[i + 1], "abc");
+        assert!(a.contains(&"--fork-session".to_owned()));
+    }
+
+    #[test]
+    fn compact_boundary_becomes_a_note() {
+        let (kind, text) = system_note("compact_boundary", &json!({})).unwrap();
+        assert_eq!(kind, NoteKind::Compact);
+        assert!(text.contains("compacted"));
+        assert!(system_note("thinking_tokens", &json!({})).is_none());
+    }
+
+    #[test]
+    fn hook_notes_flag_errors() {
+        let (k, t) = system_note(
+            "hook_response",
+            &json!({"hook_name":"fmt","output":"ok  done"}),
+        )
+        .unwrap();
+        assert_eq!(k, NoteKind::Hook);
+        assert_eq!(t, "hook fmt: ok done");
+        let (k, _) =
+            system_note("hook_response", &json!({"hook_name":"fmt","exit_code":2})).unwrap();
+        assert_eq!(k, NoteKind::Error);
+    }
+
+    #[test]
+    fn thinking_stream_then_final_block() {
+        let mut s = Session::new(NewSession::new(SessionKey(1), "C:\\work"), Local::now());
+        s.thinking_delta("a");
+        s.thinking_delta("b");
+        s.close_streaming();
+        s.finalize_thinking("ab");
+        assert_eq!(
+            s.transcript,
+            vec![Item::Thinking {
+                text: "ab".into(),
+                finalized: true
+            }]
+        );
+    }
+
+    #[test]
+    fn context_left_uses_model_window() {
+        // 200k window: threshold 184k.
+        assert_eq!(context_left_percent(Some("claude-opus"), 0), 100.0);
+        let half = context_left_percent(Some("claude-opus"), 92_000);
+        assert!((half - 50.0).abs() < 1e-9);
+        assert_eq!(context_left_percent(None, 500_000), 0.0);
+        // 1M window: threshold 920k.
+        let p = context_left_percent(Some("claude-opus[1m]"), 460_000);
+        assert!((p - 50.0).abs() < 1e-9);
     }
 }
 

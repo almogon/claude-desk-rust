@@ -104,10 +104,7 @@ fn group(
 
 fn session_menu(ui: &mut Ui, s: &Session, actions: &mut Vec<Action>) {
     let alive = !matches!(s.status, SessionStatus::Finished { .. });
-    if ui
-        .add_enabled(alive, egui::Button::new("Stop"))
-        .clicked()
-    {
+    if ui.add_enabled(alive, egui::Button::new("Stop")).clicked() {
         actions.push(Action::Close(s.key));
         ui.close();
     }
@@ -325,10 +322,7 @@ fn history(ui: &mut Ui, app: &mut DeckApp, actions: &mut Vec<Action>) {
                     .on_hover_text(f.clone());
             }
         });
-    ui.checkbox(
-        &mut app.settings.show_test_sessions,
-        "Show test sessions",
-    );
+    ui.checkbox(&mut app.settings.show_test_sessions, "Show test sessions");
     ui.add_space(4.0);
 
     let f = app.history_filter.to_lowercase();
