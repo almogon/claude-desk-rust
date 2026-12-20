@@ -125,6 +125,10 @@ pub struct Settings {
     pub diff_open: bool,
     /// Run new conversations in their own git worktree (when the folder is a repo).
     pub use_worktree: bool,
+    /// Name of the active theme (custom themes first, then presets).
+    pub theme: String,
+    /// User-defined palettes.
+    pub custom_themes: Vec<theme::CustomTheme>,
 }
 
 impl Default for Settings {
@@ -141,6 +145,8 @@ impl Default for Settings {
             show_test_sessions: false,
             diff_open: false,
             use_worktree: false,
+            theme: theme::DEFAULT_THEME.into(),
+            custom_themes: Vec::new(),
         }
     }
 }
@@ -334,11 +340,14 @@ impl DeckApp {
     /// Builds the app, restoring persisted settings and installing the theme.
     pub fn new(cc: &eframe::CreationContext<'_>) -> DeckApp {
         egui_extras::install_image_loaders(&cc.egui_ctx);
-        theme::apply(&cc.egui_ctx);
         let settings: Settings = cc
             .storage
             .and_then(|s| eframe::get_value(s, "settings"))
             .unwrap_or_default();
+        theme::set_palette(
+            &cc.egui_ctx,
+            theme::resolve_theme(&settings.theme, &settings.custom_themes),
+        );
         let ctx = cc.egui_ctx.clone();
         let repaint_ctx = ctx.clone();
         let notifier: Notifier = Arc::new(move || repaint_ctx.request_repaint());

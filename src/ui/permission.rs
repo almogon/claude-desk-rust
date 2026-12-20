@@ -7,7 +7,7 @@ use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use serde_json::Value;
 
 use super::chat::tool_summary;
-use super::theme::{self, ACCENT, AMBER, BG, MUTED, OK, R_CARD, RED};
+use super::theme::{self, R_CARD, accent, amber, bg, muted_color, ok, red};
 use super::{Action, dot, trunc};
 use crate::protocol::{PermissionDecision, PermissionMode};
 use crate::session::SessionKey;
@@ -54,14 +54,14 @@ pub fn card(
 ) {
     if let Some(allowed) = p.resolved {
         let (txt, color) = if allowed {
-            (format!("Allowed: {}", p.tool_name), OK)
+            (format!("Allowed: {}", p.tool_name), ok())
         } else {
-            (format!("Denied: {}", p.tool_name), RED)
+            (format!("Denied: {}", p.tool_name), red())
         };
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             dot(ui, color, 3.5);
-            ui.label(RichText::new(txt).small().color(MUTED));
+            ui.label(RichText::new(txt).small().color(muted_color()));
         });
         return;
     }
@@ -77,8 +77,8 @@ pub fn card(
     let plan_id = ui.make_persistent_id(("plan_edit", &p.request_id));
     let mut plan_st: PlanEdit = ui.data(|d| d.get_temp(plan_id)).unwrap_or_default();
     Frame::new()
-        .fill(theme::tint(AMBER, 18))
-        .stroke(Stroke::new(1.0, AMBER))
+        .fill(theme::tint(amber(), 18))
+        .stroke(Stroke::new(1.0, amber()))
         .corner_radius(R_CARD)
         .inner_margin(Margin::same(12))
         .show(ui, |ui| {
@@ -90,7 +90,7 @@ pub fn card(
             } else {
                 format!("Permission requested · {}", p.tool_name)
             };
-            ui.label(theme::semibold(title).color(AMBER));
+            ui.label(theme::semibold(title).color(amber()));
             if let Some(d) = &p.description
                 && !is_plan
                 && !is_ask
@@ -118,7 +118,7 @@ pub fn card(
                 let s = tool_summary(&p.tool_name, &p.input);
                 if !s.is_empty() {
                     Frame::new()
-                        .fill(BG)
+                        .fill(bg())
                         .corner_radius(6)
                         .inner_margin(Margin::symmetric(8, 6))
                         .show(ui, |ui| {
@@ -134,8 +134,8 @@ pub fn card(
 
             ui.add_space(4.0);
             let primary = |label: &str| {
-                egui::Button::new(RichText::new(label).color(BG))
-                    .fill(ACCENT)
+                egui::Button::new(RichText::new(label).color(bg()))
+                    .fill(accent())
                     .stroke(Stroke::NONE)
             };
 
@@ -247,7 +247,7 @@ pub fn card(
                 for (i, c) in choices.iter().enumerate() {
                     let is_sel = st.selected == i;
                     let text = RichText::new(format!("{}. {}", i + 1, c.label));
-                    let text = if is_sel { text.color(ACCENT) } else { text };
+                    let text = if is_sel { text.color(accent()) } else { text };
                     let mut r = ui.selectable_label(is_sel, text);
                     if let Some(t) = &c.tooltip {
                         r = r.on_hover_text(t);
@@ -279,7 +279,7 @@ pub fn card(
                                 let hint = egui::Label::new(
                                     RichText::new("Tab to add instructions")
                                         .small()
-                                        .color(MUTED),
+                                        .color(muted_color()),
                                 )
                                 .sense(egui::Sense::click());
                                 if ui.add(hint).clicked() {
@@ -346,7 +346,8 @@ pub fn card(
                         .desired_width(f32::INFINITY),
                 );
                 ui.horizontal(|ui| {
-                    let confirm = egui::Button::new(RichText::new("Confirm").color(BG)).fill(RED);
+                    let confirm =
+                        egui::Button::new(RichText::new("Confirm").color(bg())).fill(red());
                     if ui.add(confirm).clicked() {
                         let message = if reason.trim().is_empty() {
                             if is_plan {

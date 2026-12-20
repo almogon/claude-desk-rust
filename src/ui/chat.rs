@@ -6,7 +6,7 @@ use egui::{Align, Frame, Layout, Margin, RichText, ScrollArea, Sense, Ui};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 
 use super::inline_diff;
-use super::theme::{self, ACCENT, BG, MUTED, OK, R_BUBBLE, R_CARD, RAISED, RED};
+use super::theme::{self, R_BUBBLE, R_CARD, accent, bg, muted_color, ok, raised, red};
 use super::{
     Action, DeckApp, Selected, dot, fmt_cost, fmt_duration_ms, fmt_tokens, input, permission,
     reading_column, short_dir, trunc,
@@ -70,7 +70,7 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, actions: &mut Vec<Action>) {
                             for (text, _) in queues.get(&key).into_iter().flatten() {
                                 ui.label(
                                     RichText::new(format!("> {} (queued)", trunc(text, 200)))
-                                        .color(MUTED),
+                                        .color(muted_color()),
                                 );
                             }
                             ui.add_space(12.0);
@@ -91,8 +91,8 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, actions: &mut Vec<Action>) {
                         ui.label(theme::muted("· solo lectura"));
                     });
                     ui.add_space(4.0);
-                    let btn = egui::Button::new(RichText::new("Resume conversation").color(BG))
-                        .fill(ACCENT)
+                    let btn = egui::Button::new(RichText::new("Resume conversation").color(bg()))
+                        .fill(accent())
                         .stroke(egui::Stroke::NONE);
                     if ui.add(btn).clicked() {
                         actions.push(Action::ResumeHistory);
@@ -136,8 +136,8 @@ fn welcome(ui: &mut Ui, actions: &mut Vec<Action>) {
             "Select a conversation from the sidebar or start a new one.",
         ));
         ui.add_space(12.0);
-        let btn = egui::Button::new(RichText::new("New conversation").color(BG))
-            .fill(ACCENT)
+        let btn = egui::Button::new(RichText::new("New conversation").color(bg()))
+            .fill(accent())
             .stroke(egui::Stroke::NONE);
         if ui.add(btn).clicked() {
             actions.push(Action::NewConversation);
@@ -210,8 +210,8 @@ fn working_line(ui: &mut Ui, s: &Session) {
         text.push_str(&format!(" · {name}"));
     }
     ui.horizontal(|ui| {
-        ui.label(RichText::new(glyph).color(ACCENT));
-        ui.label(RichText::new(text).color(ACCENT));
+        ui.label(RichText::new(glyph).color(accent()));
+        ui.label(RichText::new(text).color(accent()));
     });
     ui.ctx()
         .request_repaint_after(std::time::Duration::from_millis(120));
@@ -220,12 +220,12 @@ fn working_line(ui: &mut Ui, s: &Session) {
 /// CLI-style welcome box, shown while the transcript is empty.
 fn welcome_box(ui: &mut Ui, cwd: &str) {
     Frame::new()
-        .stroke(egui::Stroke::new(1.0, ACCENT))
+        .stroke(egui::Stroke::new(1.0, accent()))
         .corner_radius(R_CARD)
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("✻").color(ACCENT));
+                ui.label(RichText::new("✻").color(accent()));
                 ui.label("Welcome to Claude Code!");
             });
             ui.add_space(4.0);
@@ -233,13 +233,13 @@ fn welcome_box(ui: &mut Ui, cwd: &str) {
             ui.label(theme::muted(format!("cwd: {cwd}")));
         });
     ui.add_space(10.0);
-    ui.label(RichText::new("Tips for getting started:").color(MUTED));
+    ui.label(RichText::new("Tips for getting started:").color(muted_color()));
     for tip in [
         "1. Ask Claude to explain the codebase",
         "2. Use @ to reference files",
         "3. Use ! to run shell commands",
     ] {
-        ui.label(RichText::new(tip).color(MUTED));
+        ui.label(RichText::new(tip).color(muted_color()));
     }
 }
 
@@ -283,8 +283,9 @@ fn thinking_view(ui: &mut Ui, text: &str) {
     } else {
         "✻ Thinking… (ctrl+o to expand)"
     };
-    let head =
-        ui.add(egui::Label::new(RichText::new(label).italics().color(MUTED)).selectable(false));
+    let head = ui.add(
+        egui::Label::new(RichText::new(label).italics().color(muted_color())).selectable(false),
+    );
     let resp = ui
         .interact(head.rect, state_id.with("click"), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -294,7 +295,7 @@ fn thinking_view(ui: &mut Ui, text: &str) {
     if shown {
         ui.horizontal_top(|ui| {
             ui.add_space(16.0);
-            ui.add(egui::Label::new(RichText::new(text).italics().color(MUTED)).wrap());
+            ui.add(egui::Label::new(RichText::new(text).italics().color(muted_color())).wrap());
         });
     }
 }
@@ -309,8 +310,8 @@ fn diff_block(ui: &mut Ui, lines: &[inline_diff::DiffLine]) {
         let (rect, _) =
             ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_H), Sense::hover());
         let (bg, prefix) = match l.kind {
-            DiffKind::Add => (Some(theme::tint(OK, 40)), "+ "),
-            DiffKind::Remove => (Some(theme::tint(RED, 40)), "- "),
+            DiffKind::Add => (Some(theme::diff_add_bg()), "+ "),
+            DiffKind::Remove => (Some(theme::diff_del_bg()), "- "),
             DiffKind::Context => (None, "  "),
             DiffKind::Note => (None, ""),
         };
@@ -324,13 +325,13 @@ fn diff_block(ui: &mut Ui, lines: &[inline_diff::DiffLine]) {
                 egui::Align2::LEFT_CENTER,
                 format!("{n:>4}"),
                 font.clone(),
-                MUTED,
+                muted_color(),
             );
         }
         let color = if l.kind == DiffKind::Note {
-            MUTED
+            muted_color()
         } else {
-            theme::TEXT
+            theme::text()
         };
         let text: String = l.text.replace('\t', "    ").chars().take(400).collect();
         painter.text(
@@ -378,7 +379,7 @@ fn tool_result_line(
     result: &Option<(String, bool)>,
 ) -> (String, egui::Color32) {
     let Some((text, is_err)) = result else {
-        return ("Running…".into(), MUTED);
+        return ("Running…".into(), muted_color());
     };
     let first_line = text
         .lines()
@@ -391,7 +392,7 @@ fn tool_result_line(
         } else {
             first_line
         };
-        return (trunc(l, 200), RED);
+        return (trunc(l, 200), red());
     }
     let file = input
         .get("file_path")
@@ -436,7 +437,7 @@ fn tool_result_line(
             }
         }
     };
-    (s, MUTED)
+    (s, muted_color())
 }
 
 /// One tool call, CLI style: `● Name(arg)` plus a `⎿` result line. Click toggles the full output.
@@ -457,10 +458,10 @@ fn tool_row(ui: &mut Ui, item: &Item) {
             let a = 0.55 + 0.45 * (0.5 + 0.5 * (t * 5.0).sin()) as f32;
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(60));
-            ACCENT.gamma_multiply(a)
+            accent().gamma_multiply(a)
         }
-        Some((_, true)) => RED,
-        Some((_, false)) => OK,
+        Some((_, true)) => red(),
+        Some((_, false)) => ok(),
     };
     let state_id = ui.make_persistent_id(("tool_open", id));
     let open = ui.data(|d| d.get_temp::<bool>(state_id)).unwrap_or(false);
@@ -480,7 +481,7 @@ fn tool_row(ui: &mut Ui, item: &Item) {
             ui.spacing_mut().item_spacing.x = 0.0;
             ui.label(RichText::new("●").color(bullet));
             ui.add_space(8.0);
-            ui.label(theme::semibold(name).color(theme::TEXT));
+            ui.label(theme::semibold(name).color(theme::text()));
             if !arg.is_empty() {
                 ui.add(
                     egui::Label::new(RichText::new(format!("({})", trunc(&arg, 120))))
@@ -511,7 +512,7 @@ fn tool_row(ui: &mut Ui, item: &Item) {
         ui.horizontal(|ui| {
             ui.add_space(22.0);
             Frame::new()
-                .fill(RAISED)
+                .fill(raised())
                 .corner_radius(R_CARD)
                 .inner_margin(Margin::same(8))
                 .show(ui, |ui| {
@@ -525,7 +526,7 @@ fn tool_row(ui: &mut Ui, item: &Item) {
                             if let Some(d) = diff.as_ref().filter(|_| show_diff) {
                                 diff_block(ui, d);
                             } else {
-                                let c = if *is_err { RED } else { theme::TEXT };
+                                let c = if *is_err { red() } else { theme::text() };
                                 ui.label(
                                     RichText::new(trunc(text, 20_000))
                                         .monospace()
@@ -552,13 +553,13 @@ fn item_view(
             text, attachments, ..
         } => {
             Frame::new()
-                .fill(RAISED)
+                .fill(raised())
                 .corner_radius(R_BUBBLE)
                 .inner_margin(Margin::symmetric(8, 4))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal_top(|ui| {
-                        ui.label(RichText::new(">").color(MUTED));
+                        ui.label(RichText::new(">").color(muted_color()));
                         ui.vertical(|ui| {
                             if !attachments.is_empty() {
                                 ui.horizontal_wrapped(|ui| {
@@ -575,12 +576,14 @@ fn item_view(
                                             continue;
                                         }
                                         Frame::new()
-                                            .fill(BG)
+                                            .fill(bg())
                                             .corner_radius(R_CARD)
                                             .inner_margin(Margin::symmetric(8, 2))
                                             .show(ui, |ui| {
                                                 ui.label(
-                                                    RichText::new(&a.label).small().color(MUTED),
+                                                    RichText::new(&a.label)
+                                                        .small()
+                                                        .color(muted_color()),
                                                 );
                                             });
                                     }
@@ -596,11 +599,12 @@ fn item_view(
         Item::AssistantText { text, .. } => {
             let w = ui.available_width() - 22.0;
             ui.horizontal_top(|ui| {
-                ui.label(RichText::new("●").color(theme::TEXT));
+                ui.label(RichText::new("●").color(theme::text()));
                 ui.vertical(|ui| {
                     ui.set_max_width(w);
                     CommonMarkViewer::new()
                         .syntax_theme_dark("base16-ocean.dark")
+                        .syntax_theme_light("base16-ocean.light")
                         .show(ui, cache, text);
                 });
             });
@@ -612,16 +616,16 @@ fn item_view(
             output,
             failed,
         } => {
-            ui.label(RichText::new(format!("! {command}")).color(theme::PINK));
+            ui.label(RichText::new(format!("! {command}")).color(theme::pink()));
             let body = if output.is_empty() {
                 "(No content)".to_owned()
             } else {
                 trunc(output, 20_000)
             };
-            let color = if *failed { RED } else { MUTED };
+            let color = if *failed { red() } else { muted_color() };
             ui.horizontal_top(|ui| {
                 ui.add_space(4.0);
-                ui.label(RichText::new("⎿").color(MUTED));
+                ui.label(RichText::new("⎿").color(muted_color()));
                 ui.label(RichText::new(body).monospace().color(color));
             });
         }
@@ -633,23 +637,35 @@ fn item_view(
             NoteKind::Compact => {
                 ui.separator();
                 ui.vertical_centered(|ui| {
-                    ui.label(RichText::new(format!("✻ {text}")).small().color(MUTED));
+                    ui.label(
+                        RichText::new(format!("✻ {text}"))
+                            .small()
+                            .color(muted_color()),
+                    );
                 });
                 ui.separator();
             }
             NoteKind::Hook => {
                 if is_verbose(ui) {
-                    ui.label(RichText::new(format!("⎿  {text}")).small().color(MUTED));
+                    ui.label(
+                        RichText::new(format!("⎿  {text}"))
+                            .small()
+                            .color(muted_color()),
+                    );
                 }
             }
             _ => {
-                let color = if *kind == NoteKind::Error { RED } else { MUTED };
+                let color = if *kind == NoteKind::Error {
+                    red()
+                } else {
+                    muted_color()
+                };
                 ui.label(RichText::new(text).small().color(color));
             }
         },
         Item::TurnSummary(t) => {
             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                ui.label(RichText::new(turn_short(t)).small().color(MUTED))
+                ui.label(RichText::new(turn_short(t)).small().color(muted_color()))
                     .on_hover_text(turn_text(t));
             });
         }
@@ -709,18 +725,22 @@ fn todo_strip(ui: &mut Ui, s: &Session) {
     let id = egui::Id::NULL.with(("todo_collapsed", s.key.0));
     let mut collapsed: bool = ui.data(|d| d.get_temp(id)).unwrap_or(false);
     egui::Panel::bottom(egui::Id::NULL.with(("todo_panel", s.key.0)))
-        .frame(Frame::new().fill(BG).inner_margin(Margin::symmetric(14, 6)))
+        .frame(
+            Frame::new()
+                .fill(bg())
+                .inner_margin(Margin::symmetric(14, 6)),
+        )
         .show(ui, |ui| {
             reading_column(ui, |ui| {
                 Frame::new()
-                    .fill(RAISED)
+                    .fill(raised())
                     .corner_radius(R_CARD)
                     .inner_margin(Margin::symmetric(10, 6))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         let head = ui.horizontal(|ui| {
                             let chevron = if collapsed { "▸" } else { "▾" };
-                            ui.label(RichText::new(chevron).color(MUTED));
+                            ui.label(RichText::new(chevron).color(muted_color()));
                             ui.label(theme::semibold("Tasks"));
                             ui.label(theme::muted(format!("{done}/{}", todos.len())));
                         });
@@ -755,17 +775,21 @@ fn todo_row(ui: &mut Ui, t: &TodoItem) {
         TodoStatus::Pending => {
             let (r, _) = ui.allocate_exact_size(egui::vec2(11.0, 16.0), Sense::hover());
             ui.painter()
-                .circle_stroke(r.center(), 4.0, egui::Stroke::new(1.0, MUTED));
-            ui.label(RichText::new(&t.content).color(MUTED));
+                .circle_stroke(r.center(), 4.0, egui::Stroke::new(1.0, muted_color()));
+            ui.label(RichText::new(&t.content).color(muted_color()));
         }
         TodoStatus::InProgress => {
-            dot(ui, ACCENT, 4.0);
+            dot(ui, accent(), 4.0);
             let text = t.active_form.as_deref().unwrap_or(&t.content);
             ui.label(RichText::new(text));
         }
         TodoStatus::Completed => {
-            ui.label(RichText::new("✔").color(OK));
-            ui.label(RichText::new(&t.content).color(MUTED).strikethrough());
+            ui.label(RichText::new("✔").color(ok()));
+            ui.label(
+                RichText::new(&t.content)
+                    .color(muted_color())
+                    .strikethrough(),
+            );
         }
     });
 }
@@ -824,18 +848,18 @@ pub fn tool_summary(name: &str, input: &serde_json::Value) -> String {
 
 /// Color of a `/context` category by its position.
 fn context_color(kind: &str, idx: usize) -> egui::Color32 {
-    const PALETTE: [egui::Color32; 6] = [
-        theme::BLUE,
-        theme::PURPLE,
-        theme::AMBER,
-        ACCENT,
-        OK,
-        theme::TEAL,
+    let palette = [
+        theme::blue(),
+        theme::purple(),
+        theme::amber(),
+        accent(),
+        ok(),
+        theme::teal(),
     ];
     match kind {
-        "free" => theme::LINE,
-        "buffer" => MUTED,
-        _ => PALETTE[idx % PALETTE.len()],
+        "free" => theme::line(),
+        "buffer" => muted_color(),
+        _ => palette[idx % palette.len()],
     }
 }
 
@@ -869,7 +893,7 @@ fn context_view(ui: &mut Ui, info: &crate::state::ContextInfo) {
         ui.vertical(|ui| {
             ui.label(theme::semibold("Context Usage"));
             if let Some(m) = &info.model {
-                ui.label(RichText::new(m).color(MUTED));
+                ui.label(RichText::new(m).color(muted_color()));
             }
             ui.label(format!(
                 "{}/{}k tokens ({:.0}%)",
@@ -904,7 +928,7 @@ fn context_view(ui: &mut Ui, info: &crate::state::ContextInfo) {
                     "Context left until auto-compact: {:.0}%",
                     info.left_until_compact()
                 ))
-                .color(MUTED),
+                .color(muted_color()),
             );
         });
     });

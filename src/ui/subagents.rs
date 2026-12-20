@@ -7,7 +7,7 @@ use egui::{Frame, Margin, RichText, ScrollArea, Ui};
 use egui_extras::{Column, TableBuilder};
 
 use super::chat::render_items;
-use super::theme::{self, ACCENT, MUTED, OK, R_CARD, RAISED, RED};
+use super::theme::{self, R_CARD, accent, muted_color, ok, raised, red};
 use super::{Action, DeckApp, dot, fmt_duration_ms, fmt_tokens, trunc};
 use crate::state::{Session, Subagent, SubagentStatus};
 
@@ -45,7 +45,7 @@ fn elapsed_ms(a: &Subagent) -> u64 {
 fn type_cell(ui: &mut Ui, a: &Subagent) {
     ui.label(a.subagent_type.as_deref().unwrap_or("agent"));
     if a.background {
-        ui.label(RichText::new("bg").small().color(ACCENT));
+        ui.label(RichText::new("bg").small().color(accent()));
     }
 }
 
@@ -141,7 +141,7 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, actions: &mut Vec<Action>) {
                                 body.row(26.0, |mut row| {
                                     row.set_selected(sel == a.tool_use_id);
                                     row.col(|ui| {
-                                        ui.add(egui::Spinner::new().size(12.0).color(ACCENT));
+                                        ui.add(egui::Spinner::new().size(12.0).color(accent()));
                                     });
                                     row.col(|ui| type_cell(ui, a));
                                     row.col(|ui| {
@@ -160,11 +160,14 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, actions: &mut Vec<Action>) {
                                         ));
                                     });
                                     row.col(|ui| {
-                                        ui.label(RichText::new(fmt_duration_ms(ms)).color(MUTED));
+                                        ui.label(
+                                            RichText::new(fmt_duration_ms(ms)).color(muted_color()),
+                                        );
                                     });
                                     row.col(|ui| {
                                         ui.label(
-                                            RichText::new(a.tool_count.to_string()).color(MUTED),
+                                            RichText::new(a.tool_count.to_string())
+                                                .color(muted_color()),
                                         );
                                     });
                                     if row.response().clicked() {
@@ -181,7 +184,7 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, actions: &mut Vec<Action>) {
                 ui.add_space(6.0);
                 let sum: u64 = finished.iter().map(|(_, a)| a.tokens_total()).sum();
                 let title = format!("Finished · {} · {} tokens", finished.len(), fmt_tokens(sum));
-                egui::CollapsingHeader::new(RichText::new(title).small().color(MUTED))
+                egui::CollapsingHeader::new(RichText::new(title).small().color(muted_color()))
                     .id_salt("subagents_finished_header")
                     .default_open(false)
                     .show(ui, |ui| {
@@ -193,7 +196,7 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, actions: &mut Vec<Action>) {
             if let Some((_, a)) = list.iter().find(|(_, a)| a.tool_use_id == sel) {
                 ui.add_space(8.0);
                 Frame::new()
-                    .fill(RAISED)
+                    .fill(raised())
                     .corner_radius(R_CARD)
                     .inner_margin(Margin::same(10))
                     .show(ui, |ui| {
@@ -328,9 +331,9 @@ fn finished_section(ui: &mut Ui, finished: &[(&Session, &Subagent)], all: bool, 
                         row.set_selected(*sel == a.tool_use_id);
                         row.col(|ui| {
                             if a.status == SubagentStatus::Failed {
-                                dot(ui, RED, 4.0);
+                                dot(ui, red(), 4.0);
                             } else {
-                                dot(ui, OK, 4.0);
+                                dot(ui, ok(), 4.0);
                             }
                         });
                         row.col(|ui| type_cell(ui, a));
@@ -345,13 +348,17 @@ fn finished_section(ui: &mut Ui, finished: &[(&Session, &Subagent)], all: bool, 
                             ui.label(theme::muted(short_model(a.model.as_deref())));
                         });
                         row.col(|ui| {
-                            ui.label(RichText::new(fmt_duration_ms(elapsed_ms(a))).color(MUTED));
+                            ui.label(
+                                RichText::new(fmt_duration_ms(elapsed_ms(a))).color(muted_color()),
+                            );
                         });
                         row.col(|ui| {
-                            ui.label(RichText::new(a.tool_count.to_string()).color(MUTED));
+                            ui.label(RichText::new(a.tool_count.to_string()).color(muted_color()));
                         });
                         row.col(|ui| {
-                            ui.label(RichText::new(fmt_tokens(a.tokens_total())).color(MUTED));
+                            ui.label(
+                                RichText::new(fmt_tokens(a.tokens_total())).color(muted_color()),
+                            );
                         });
                         if row.response().clicked() {
                             toggle(sel, &a.tool_use_id);

@@ -3,15 +3,15 @@
 use chrono::{DateTime, Local};
 use egui::{Color32, Frame, Margin, ProgressBar, RichText, ScrollArea, Stroke, Ui};
 
-use super::theme::{self, AMBER, LINE, MUTED, OK, RED, SURFACE};
+use super::theme::{self, amber, line, muted_color, ok, red, surface};
 use super::{Action, BottomTab, DeckApp, fmt_cost, fmt_tokens, subagents};
 use crate::state::{RateWindowState, TokenTotals};
 
 pub fn show_bottom(ui: &mut Ui, app: &mut DeckApp, actions: &mut Vec<Action>) {
     let collapsed = app.settings.bottom_collapsed;
     let frame = Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0, LINE))
+        .fill(surface())
+        .stroke(Stroke::new(1.0, line()))
         .inner_margin(Margin::symmetric(14, 6));
     // Different ids so the stored height of the open panel survives folding.
     let panel = if collapsed {
@@ -43,7 +43,7 @@ pub fn show_bottom(ui: &mut Ui, app: &mut DeckApp, actions: &mut Vec<Action>) {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let text = if collapsed { "Expand" } else { "Collapse" };
                 if ui
-                    .small_button(RichText::new(text).color(MUTED))
+                    .small_button(RichText::new(text).color(muted_color()))
                     .on_hover_text("Collapse or expand the bottom panel")
                     .clicked()
                 {
@@ -64,11 +64,11 @@ pub fn show_bottom(ui: &mut Ui, app: &mut DeckApp, actions: &mut Vec<Action>) {
 
 fn bar_color(u: f64) -> Color32 {
     if u < 0.6 {
-        OK
+        ok()
     } else if u < 0.85 {
-        AMBER
+        amber()
     } else {
-        RED
+        red()
     }
 }
 
@@ -144,13 +144,13 @@ fn usage_tab(ui: &mut Ui, app: &mut DeckApp, actions: &mut Vec<Action>) {
                     }
                 });
                 if let Some(e) = &app.usage_error {
-                    ui.label(RichText::new(e).color(RED));
+                    ui.label(RichText::new(e).color(red()));
                 }
                 if let Some(t) = app.state.usage_text() {
                     egui::CollapsingHeader::new(
                         RichText::new(format!("/usage output · {}", t.at.format("%H:%M:%S")))
                             .small()
-                            .color(MUTED),
+                            .color(muted_color()),
                     )
                     .show(ui, |ui| {
                         ui.label(RichText::new(&t.text).monospace());

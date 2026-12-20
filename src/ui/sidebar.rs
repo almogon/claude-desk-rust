@@ -3,7 +3,7 @@
 use chrono::{DateTime, Local};
 use egui::{Align2, FontId, Frame, Id, Margin, RichText, ScrollArea, Sense, Ui, UiBuilder, vec2};
 
-use super::theme::{self, ACCENT, BG, LINE, MUTED, RAISED, RED, SURFACE, TEXT};
+use super::theme::{self, accent, bg, line, muted_color, raised, red, surface, text};
 use super::{Action, DeckApp, Selected, short_dir, trunc};
 use crate::history::{HistoryEntry, is_test_cwd};
 use crate::session::SessionKey;
@@ -32,13 +32,13 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, actions: &mut Vec<Action>) {
         .size_range(MIN_WIDTH..=max_w)
         .frame(
             Frame::new()
-                .fill(SURFACE)
-                .stroke(egui::Stroke::new(1.0, LINE))
+                .fill(surface())
+                .stroke(egui::Stroke::new(1.0, line()))
                 .inner_margin(Margin::same(10)),
         )
         .show(ui, |ui| {
-            let primary = egui::Button::new(RichText::new("New conversation").color(BG))
-                .fill(ACCENT)
+            let primary = egui::Button::new(RichText::new("New conversation").color(bg()))
+                .fill(accent())
                 .stroke(egui::Stroke::NONE);
             if ui
                 .add_sized([ui.available_width(), 32.0], primary)
@@ -123,9 +123,9 @@ fn row(ui: &mut Ui, s: &Session, selected: bool, actions: &mut Vec<Action>) {
             rect,
             6,
             if selected {
-                RAISED
+                raised()
             } else {
-                theme::tint(RAISED, 140)
+                theme::tint(raised(), 140)
             },
         );
     }
@@ -133,7 +133,7 @@ fn row(ui: &mut Ui, s: &Session, selected: bool, actions: &mut Vec<Action>) {
     if selected {
         let bar =
             egui::Rect::from_min_size(rect.min + vec2(0.0, 6.0), vec2(3.0, rect.height() - 12.0));
-        painter.rect_filled(bar, 2, ACCENT);
+        painter.rect_filled(bar, 2, accent());
     }
     let ind = egui::Rect::from_center_size(rect.left_center() + vec2(18.0, 0.0), vec2(16.0, 16.0));
     match s.status {
@@ -160,20 +160,20 @@ fn row(ui: &mut Ui, s: &Session, selected: bool, actions: &mut Vec<Action>) {
         Align2::LEFT_TOP,
         title,
         FontId::proportional(14.5),
-        TEXT,
+        text(),
     );
     p.text(
         rect.min + vec2(34.0, 27.0),
         Align2::LEFT_TOP,
         sub,
         FontId::proportional(12.0),
-        MUTED,
+        muted_color(),
     );
     if hovered {
         let btn =
             egui::Rect::from_center_size(rect.right_center() - vec2(16.0, 0.0), vec2(24.0, 24.0));
         ui.scope_builder(UiBuilder::new().max_rect(btn), |ui| {
-            ui.menu_button(RichText::new("...").color(MUTED), |ui| {
+            ui.menu_button(RichText::new("...").color(muted_color()), |ui| {
                 session_menu(ui, s, actions)
             });
         });
@@ -200,7 +200,7 @@ pub fn confirm_delete(ctx: &egui::Context, app: &mut DeckApp, actions: &mut Vec<
         ));
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            let del = egui::Button::new(RichText::new("Delete").color(BG)).fill(RED);
+            let del = egui::Button::new(RichText::new("Delete").color(bg())).fill(red());
             if ui.add(del).clicked() {
                 actions.push(Action::DeleteHistory(Box::new(entry.clone())));
             }
@@ -237,16 +237,16 @@ fn history_row(ui: &mut Ui, e: &HistoryEntry, selected: bool) -> egui::Response 
             rect,
             6,
             if selected {
-                RAISED
+                raised()
             } else {
-                theme::tint(RAISED, 140)
+                theme::tint(raised(), 140)
             },
         );
     }
     if selected {
         let bar =
             egui::Rect::from_min_size(rect.min + vec2(0.0, 6.0), vec2(3.0, rect.height() - 12.0));
-        ui.painter().rect_filled(bar, 2, ACCENT);
+        ui.painter().rect_filled(bar, 2, accent());
     }
     let p = ui.painter().with_clip_rect(rect.shrink2(vec2(6.0, 0.0)));
     p.text(
@@ -254,7 +254,7 @@ fn history_row(ui: &mut Ui, e: &HistoryEntry, selected: bool) -> egui::Response 
         Align2::LEFT_TOP,
         trunc(&e.title, 44),
         FontId::proportional(14.0),
-        TEXT,
+        text(),
     );
     let sub = format!(
         "{} · {}",
@@ -266,7 +266,7 @@ fn history_row(ui: &mut Ui, e: &HistoryEntry, selected: bool) -> egui::Response 
         Align2::LEFT_TOP,
         sub,
         FontId::proportional(12.0),
-        MUTED,
+        muted_color(),
     );
     resp
 }
@@ -374,7 +374,7 @@ fn history(ui: &mut Ui, app: &mut DeckApp, actions: &mut Vec<Action>) {
                         actions.push(Action::OpenHistory(Box::new(e.clone())));
                         ui.close();
                     }
-                    let del = RichText::new("Delete conversation…").color(RED);
+                    let del = RichText::new("Delete conversation…").color(red());
                     if ui.button(del).clicked() {
                         actions.push(Action::AskDeleteHistory(Box::new(e.clone())));
                         ui.close();
