@@ -798,14 +798,49 @@ impl DeckApp {
         if !self.handles.contains_key(&k) {
             return false;
         }
-        if let Some(q) = self.queues.get_mut(&k)
-            && !q.is_empty()
-        {
-            let (text, atts) = q.remove(0);
-            self.send_now(k, text, atts);
-            return true;
+        if self.queues.get(&k).is_some_and(|q| !q.is_empty()) {
+            let k = self.resync_if_needed(k);
+            if let Some(q) = self.queues.get_mut(&k)
+                && !q.is_empty()
+            {
+                let (text, atts) = q.remove(0);
+                self.send_now(k, text, atts);
+                return true;
+            }
         }
         false
+    }
+
+    /// If a terminal wrote turns this idle process has not seen, restarts it
+    /// with `--resume` and returns the new key (the queue and pending `!`
+    /// output move along); otherwise returns `k`.
+    fn resync_if_needed(&mut self, k: SessionKey) -> SessionKey {
+        let needed = self.handles.contains_key(&k)
+            && self.state.session(k).is_some_and(|s| {
+                crate::terminal_sync::needs_resync(
+                    s.status == SessionStatus::Pending(PendingReason::AwaitingInput),
+                    s.external_pending,
+                    s.session_id.is_some(),
+                )
+            });
+        if !needed {
+            return k;
+        }
+        // remove_session drops these for the old key: carry them over.
+        let queue = self.queues.remove(&k);
+        let pending = self.pending_bash.remove(&k);
+        let new_key = self.restart_with_current(
+            k,
+            "Conversation reloaded: it had new messages from the terminal",
+        );
+        let target = new_key.unwrap_or(k);
+        if let Some(q) = queue {
+            self.queues.insert(target, q);
+        }
+        if let Some(p) = pending {
+            self.pending_bash.insert(target, p);
+        }
+        target
     }
 
     /// Desktop notification (on a thread) when a session finished or needs
@@ -1075,26 +1110,7 @@ impl DeckApp {
                 } else {
                     // A terminal wrote turns this process has not seen: restart
                     // it with `--resume` first so the message has the context.
-                    let resync = self.state.session(k).is_some_and(|s| {
-                        crate::terminal_sync::needs_resync(
-                            s.status == SessionStatus::Pending(PendingReason::AwaitingInput),
-                            s.external_pending,
-                            s.session_id.is_some(),
-                        )
-                    }) && self.handles.contains_key(&k);
-                    let target = if resync {
-                        let pending = self.pending_bash.remove(&k);
-                        let new_key = self.restart_with_current(
-                            k,
-                            "Conversation reloaded: it had new messages from the terminal",
-                        );
-                        if let (Some(nk), Some(p)) = (new_key, pending) {
-                            self.pending_bash.insert(nk, p);
-                        }
-                        new_key.unwrap_or(k)
-                    } else {
-                        k
-                    };
+                    let target = self.resync_if_needed(k);
                     self.send_now(target, text, attachments);
                 }
             }
