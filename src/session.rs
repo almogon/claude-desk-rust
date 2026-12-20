@@ -608,9 +608,7 @@ pub fn run_usage_command(cwd: &Path) -> Result<String, SessionError> {
         cmd.creation_flags(0x0800_0000);
         let out = tokio::time::timeout(Duration::from_secs(60), cmd.output())
             .await
-            .map_err(|_| {
-                SessionError::Command("timed out running /usage".into())
-            })?
+            .map_err(|_| SessionError::Command("timed out running /usage".into()))?
             .map_err(|e| SessionError::Spawn(e.to_string()))?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);

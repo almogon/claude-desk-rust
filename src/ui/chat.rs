@@ -2,8 +2,7 @@
 
 use std::collections::HashMap;
 
-use chrono::Local;
-use egui::{Align, CollapsingHeader, Frame, Layout, Margin, RichText, ScrollArea, Sense, Ui};
+use egui::{Align, Frame, Layout, Margin, RichText, ScrollArea, Sense, Ui};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 
 use super::theme::{self, ACCENT, BG, MUTED, OK, R_BUBBLE, R_CARD, RAISED, RED};
@@ -48,8 +47,8 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, actions: &mut Vec<Action>) {
                         reading_column(ui, |ui| {
                             ui.add_space(12.0);
                             if s.transcript.is_empty() {
-                                ui.add_space(20.0);
-                                ui.label(theme::muted("Type a message below to get started."));
+                                welcome_box(ui, &s.cwd);
+                                ui.add_space(10.0);
                             }
                             render_items(
                                 ui,
@@ -137,43 +136,98 @@ fn welcome(ui: &mut Ui, actions: &mut Vec<Action>) {
     });
 }
 
-/// Live row at the end of the transcript while Claude is working.
+/// Spinner glyphs, rotated every ~120 ms.
+const SPINNER_GLYPHS: [&str; 6] = ["·", "✢", "✳", "✶", "✻", "✽"];
+/// Verbs shown while working, rotated every few seconds.
+const WORKING_VERBS: [&str; 12] = [
+    "Thinking",
+    "Pondering",
+    "Crafting",
+    "Brewing",
+    "Noodling",
+    "Percolating",
+    "Synthesizing",
+    "Cogitating",
+    "Musing",
+    "Clauding",
+    "Ruminating",
+    "Conjuring",
+];
+
+/// Tokens as `850` or `1.2k`.
+fn fmt_tokens_short(n: usize) -> String {
+    if n < 1000 {
+        n.to_string()
+    } else {
+        format!("{:.1}k", n as f64 / 1000.0)
+    }
+}
+
+/// `12s` or `1m 5s`.
+fn fmt_elapsed(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else {
+        format!("{}m {}s", secs / 60, secs % 60)
+    }
+}
+
+/// Live row at the end of the transcript while Claude is working:
+/// `✻ Thinking… (12s · ↓ 1.2k tokens · esc to interrupt)`.
 fn working_line(ui: &mut Ui, s: &Session) {
     if !matches!(s.status, SessionStatus::Starting | SessionStatus::Running) {
         return;
     }
-    let started = s.transcript.iter().rev().find_map(|i| match i {
-        Item::UserText { at, .. } => Some(*at),
-        _ => None,
-    });
-    let mut text = "Claude is working".to_owned();
-    if let Some(at) = started {
-        let secs = Local::now().signed_duration_since(at).num_seconds().max(0);
-        text.push_str(&format!(" · {secs} s"));
-    }
+    let secs = s.turn_started_at.map_or(0, |t| t.elapsed().as_secs());
+    let time = ui.input(|i| i.time);
+    let glyph = SPINNER_GLYPHS[(time * 1000.0 / 120.0) as usize % SPINNER_GLYPHS.len()];
+    let verb = WORKING_VERBS[(secs / 4) as usize % WORKING_VERBS.len()];
+    let mut text = format!(
+        "{verb}… ({} · ↓ {} tokens · esc to interrupt)",
+        fmt_elapsed(secs),
+        fmt_tokens_short(s.streamed_chars / 4)
+    );
     let running_tool = s.transcript.iter().rev().find_map(|i| match i {
         Item::ToolUse {
-            name,
-            input,
-            result: None,
-            ..
-        } => Some((name, input)),
+            name, result: None, ..
+        } => Some(name),
         _ => None,
     });
-    if let Some((name, input)) = running_tool {
-        let sum = tool_summary(name, input);
-        if sum.is_empty() {
-            text.push_str(&format!(" · {name}"));
-        } else {
-            text.push_str(&format!(" · {name}: {}", trunc(&sum, 50)));
-        }
+    if let Some(name) = running_tool {
+        text.push_str(&format!(" · {name}"));
     }
     ui.horizontal(|ui| {
-        ui.add(egui::Spinner::new().size(14.0).color(ACCENT));
-        ui.label(RichText::new(text).small().color(ACCENT));
+        ui.label(RichText::new(glyph).color(ACCENT));
+        ui.label(RichText::new(text).color(ACCENT));
     });
     ui.ctx()
-        .request_repaint_after(std::time::Duration::from_millis(500));
+        .request_repaint_after(std::time::Duration::from_millis(120));
+}
+
+/// CLI-style welcome box, shown while the transcript is empty.
+fn welcome_box(ui: &mut Ui, cwd: &str) {
+    Frame::new()
+        .stroke(egui::Stroke::new(1.0, ACCENT))
+        .corner_radius(R_CARD)
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("✻").color(ACCENT));
+                ui.label("Welcome to Claude Code!");
+            });
+            ui.add_space(4.0);
+            ui.label(theme::muted("/help for help"));
+            ui.label(theme::muted(format!("cwd: {cwd}")));
+        });
+    ui.add_space(10.0);
+    ui.label(RichText::new("Tips for getting started:").color(MUTED));
+    for tip in [
+        "1. Ask Claude to explain the codebase",
+        "2. Use @ to reference files",
+        "3. Use ! to run shell commands",
+    ] {
+        ui.label(RichText::new(tip).color(MUTED));
+    }
 }
 
 /// Renders a list of items (main transcript, subagent or history).
@@ -187,57 +241,139 @@ pub fn render_items(
     reasons: &mut HashMap<String, String>,
     actions: &mut Vec<Action>,
 ) {
-    let mut i = 0;
-    while i < items.len() {
-        if matches!(items[i], Item::ToolUse { .. }) {
-            let start = i;
-            while i < items.len() && matches!(items[i], Item::ToolUse { .. }) {
-                i += 1;
-            }
-            ui.push_id((id_prefix, start), |ui| tool_run(ui, &items[start..i]));
-        } else {
-            ui.push_id((id_prefix, i), |ui| {
-                item_view(ui, &items[i], cache, interactive, reasons, actions);
-            });
-            i += 1;
-        }
+    for (i, item) in items.iter().enumerate() {
+        ui.push_id((id_prefix, i), |ui| {
+            item_view(ui, item, cache, interactive, reasons, actions);
+        });
         ui.add_space(4.0);
     }
 }
 
-/// One tool row, or a collapsible group for several consecutive tools.
-fn tool_run(ui: &mut Ui, run: &[Item]) {
-    if run.len() == 1 {
-        tool_row(ui, &run[0]);
-        return;
-    }
-    let running = run
-        .iter()
-        .any(|t| matches!(t, Item::ToolUse { result: None, .. }));
-    let failed = run.iter().any(|t| {
-        matches!(
-            t,
-            Item::ToolUse {
-                result: Some((_, true)),
-                ..
-            }
-        )
-    });
-    let mut title = format!("{} herramientas", run.len());
-    if running {
-        title.push_str(" · ejecutando");
-    } else if failed {
-        title.push_str(" · with errors");
-    }
-    CollapsingHeader::new(RichText::new(title).small().color(MUTED))
-        .default_open(running)
-        .show(ui, |ui| {
-            for t in run {
-                tool_row(ui, t);
-            }
-        });
+/// Main argument of a tool call, shown in parentheses after its name.
+fn tool_arg(name: &str, input: &serde_json::Value) -> String {
+    let text = |k: &str| input.get(k).and_then(|v| v.as_str());
+    let key = match name {
+        "Bash" | "PowerShell" => Some("command"),
+        "Read" | "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => Some("file_path"),
+        "Grep" | "Glob" => Some("pattern"),
+        "WebFetch" => Some("url"),
+        "WebSearch" => Some("query"),
+        "Task" | "Agent" => Some("description"),
+        _ => None,
+    };
+    let found = match key {
+        Some(k) => text(k),
+        None => input
+            .as_object()
+            .and_then(|o| o.values().find_map(|v| v.as_str())),
+    };
+    found
+        .map(|v| v.split_whitespace().collect::<Vec<_>>().join(" "))
+        .unwrap_or_default()
 }
 
+/// File name (last path component) of a path.
+fn base_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// Lines added / removed between two texts, ignoring the common head and tail.
+fn diff_counts(old: &str, new: &str) -> (usize, usize) {
+    let o: Vec<&str> = old.lines().collect();
+    let n: Vec<&str> = new.lines().collect();
+    let head = o.iter().zip(&n).take_while(|(a, b)| a == b).count();
+    let tail = o[head..]
+        .iter()
+        .rev()
+        .zip(n[head..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    (n.len() - head - tail, o.len() - head - tail)
+}
+
+/// One-line result of a tool call (the `⎿` row) and its color.
+fn tool_result_line(
+    name: &str,
+    input: &serde_json::Value,
+    result: &Option<(String, bool)>,
+) -> (String, egui::Color32) {
+    let Some((text, is_err)) = result else {
+        return ("Running…".into(), MUTED);
+    };
+    let first_line = text
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim();
+    if *is_err {
+        let l = if first_line.is_empty() {
+            "Error"
+        } else {
+            first_line
+        };
+        return (trunc(l, 200), RED);
+    }
+    let file = input
+        .get("file_path")
+        .and_then(|v| v.as_str())
+        .map(base_name)
+        .unwrap_or("file");
+    let s = match name {
+        "Read" => format!("Read {} lines", text.lines().count()),
+        "Edit" | "MultiEdit" => {
+            let get = |v: &serde_json::Value, k: &str| {
+                v.get(k)
+                    .and_then(|x| x.as_str())
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            let mut pairs = Vec::new();
+            if name == "Edit" {
+                pairs.push((get(input, "old_string"), get(input, "new_string")));
+            } else if let Some(arr) = input.get("edits").and_then(|v| v.as_array()) {
+                for e in arr {
+                    pairs.push((get(e, "old_string"), get(e, "new_string")));
+                }
+            }
+            let (a, r) = pairs
+                .iter()
+                .map(|(o, n)| diff_counts(o, n))
+                .fold((0, 0), |acc, x| (acc.0 + x.0, acc.1 + x.1));
+            if pairs.is_empty() {
+                format!("Updated {file}")
+            } else {
+                format!("Updated {file} (+{a} -{r})")
+            }
+        }
+        "Write" => {
+            let n = input
+                .get("content")
+                .and_then(|v| v.as_str())
+                .map_or(0, |c| c.lines().count());
+            format!("Wrote {n} lines to {file}")
+        }
+        "Bash" | "PowerShell" => {
+            let total = text.lines().filter(|l| !l.trim().is_empty()).count();
+            if total == 0 {
+                "(No content)".into()
+            } else if total > 1 {
+                format!("{} … +{} lines", trunc(first_line, 160), total - 1)
+            } else {
+                trunc(first_line, 200)
+            }
+        }
+        _ => {
+            if first_line.is_empty() {
+                "Done".into()
+            } else {
+                trunc(first_line, 200)
+            }
+        }
+    };
+    (s, MUTED)
+}
+
+/// One tool call, CLI style: `● Name(arg)` plus a `⎿` result line. Click toggles the full output.
 fn tool_row(ui: &mut Ui, item: &Item) {
     let Item::ToolUse {
         id,
@@ -248,61 +384,76 @@ fn tool_row(ui: &mut Ui, item: &Item) {
     else {
         return;
     };
-    let color = match result {
-        None => ACCENT,
+    let bullet = match result {
+        None => {
+            // Soft pulse while running.
+            let t = ui.input(|i| i.time);
+            let a = 0.55 + 0.45 * (0.5 + 0.5 * (t * 5.0).sin()) as f32;
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(60));
+            ACCENT.gamma_multiply(a)
+        }
         Some((_, true)) => RED,
         Some((_, false)) => OK,
     };
     let state_id = ui.make_persistent_id(("tool_open", id));
     let open = ui.data(|d| d.get_temp::<bool>(state_id)).unwrap_or(false);
-    let summary = tool_summary(name, input);
-    let row = ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        if result.is_none() {
-            ui.add(egui::Spinner::new().size(12.0).color(color));
-        } else {
-            dot(ui, color, 3.5);
-        }
-        ui.label(RichText::new(name).monospace().color(theme::TEXT));
-        if !summary.is_empty() {
-            ui.label(RichText::new(summary).monospace().color(MUTED));
-        }
+    let arg = tool_arg(name, input);
+    let (line, line_color) = tool_result_line(name, input, result);
+    let group = ui.vertical(|ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.label(RichText::new("●").color(bullet));
+            ui.add_space(8.0);
+            ui.label(theme::semibold(name).color(theme::TEXT));
+            if !arg.is_empty() {
+                ui.add(
+                    egui::Label::new(RichText::new(format!("({})", trunc(&arg, 120))))
+                        .selectable(false)
+                        .truncate(),
+                );
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(RichText::new(format!("⎿  {line}")).color(line_color))
+                    .selectable(false)
+                    .truncate(),
+            );
+        });
     });
     let resp = ui
-        .interact(row.response.rect, state_id.with("click"), Sense::click())
+        .interact(group.response.rect, state_id.with("click"), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     if resp.clicked() {
         ui.data_mut(|d| d.insert_temp(state_id, !open));
     }
-    if open {
-        Frame::new()
-            .fill(RAISED)
-            .corner_radius(R_CARD)
-            .inner_margin(Margin::same(8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                let pretty = serde_json::to_string_pretty(input).unwrap_or_default();
-                ui.label(
-                    RichText::new(trunc(&pretty, 1500))
-                        .monospace()
-                        .small()
-                        .color(MUTED),
-                );
-                match result {
-                    Some((text, is_err)) => {
-                        let c = if *is_err { RED } else { theme::TEXT };
-                        ui.label(
-                            RichText::new(trunc(text, 2000))
-                                .monospace()
-                                .small()
-                                .color(c),
-                        );
-                    }
-                    None => {
-                        ui.label(theme::muted("Running…"));
-                    }
-                }
-            });
+    if open && let Some((text, is_err)) = result {
+        ui.horizontal(|ui| {
+            ui.add_space(22.0);
+            Frame::new()
+                .fill(RAISED)
+                .corner_radius(R_CARD)
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ScrollArea::vertical()
+                        .id_salt(("tool_out", id))
+                        .max_height(320.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            let c = if *is_err { RED } else { theme::TEXT };
+                            ui.label(
+                                RichText::new(trunc(text, 20_000))
+                                    .monospace()
+                                    .small()
+                                    .color(c),
+                            );
+                        });
+                });
+        });
     }
 }
 
@@ -318,35 +469,46 @@ fn item_view(
         Item::UserText {
             text, attachments, ..
         } => {
-            let max = ui.available_width() * 0.82;
-            ui.with_layout(Layout::top_down(Align::Max), |ui| {
-                Frame::new()
-                    .fill(RAISED)
-                    .corner_radius(R_BUBBLE)
-                    .inner_margin(Margin::symmetric(12, 8))
-                    .show(ui, |ui| {
-                        ui.set_max_width(max);
-                        if !attachments.is_empty() {
-                            ui.horizontal_wrapped(|ui| {
-                                for a in attachments {
-                                    Frame::new()
-                                        .fill(BG)
-                                        .corner_radius(R_CARD)
-                                        .inner_margin(Margin::symmetric(8, 2))
-                                        .show(ui, |ui| {
-                                            ui.label(RichText::new(&a.label).small().color(MUTED));
-                                        });
-                                }
-                            });
-                        }
-                        if !text.is_empty() {
-                            ui.label(text);
-                        }
+            Frame::new()
+                .fill(RAISED)
+                .corner_radius(R_BUBBLE)
+                .inner_margin(Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_top(|ui| {
+                        ui.label(RichText::new(">").color(MUTED));
+                        ui.vertical(|ui| {
+                            if !attachments.is_empty() {
+                                ui.horizontal_wrapped(|ui| {
+                                    for a in attachments {
+                                        Frame::new()
+                                            .fill(BG)
+                                            .corner_radius(R_CARD)
+                                            .inner_margin(Margin::symmetric(8, 2))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new(&a.label).small().color(MUTED),
+                                                );
+                                            });
+                                    }
+                                });
+                            }
+                            if !text.is_empty() {
+                                ui.label(text);
+                            }
+                        });
                     });
-            });
+                });
         }
         Item::AssistantText { text, .. } => {
-            CommonMarkViewer::new().show(ui, cache, text);
+            let w = ui.available_width() - 22.0;
+            ui.horizontal_top(|ui| {
+                ui.label(RichText::new("●").color(theme::TEXT));
+                ui.vertical(|ui| {
+                    ui.set_max_width(w);
+                    CommonMarkViewer::new().show(ui, cache, text);
+                });
+            });
         }
         Item::ToolUse { .. } => tool_row(ui, item),
         Item::PermissionRequest(p) => {

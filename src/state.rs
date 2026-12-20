@@ -405,6 +405,24 @@ pub struct Session {
     last_total_cost: Option<f64>,
     /// Item index of the assistant text currently streaming.
     streaming_text: Option<usize>,
+    /// When the current turn started (user message sent).
+    pub turn_started_at: Option<std::time::Instant>,
+    /// Characters streamed (text and thinking) since the turn started.
+    pub streamed_chars: usize,
+    /// Context tokens used by the last main-thread assistant message.
+    pub last_context_tokens: u64,
+}
+
+/// Percentage of context left until auto-compact (92% of the window).
+/// The window is 1M tokens for `[1m]` models and 200k otherwise.
+pub fn context_left_percent(model: Option<&str>, used: u64) -> f64 {
+    let window = if model.is_some_and(|m| m.contains("[1m]")) {
+        1_000_000.0
+    } else {
+        200_000.0
+    };
+    let threshold = window * 0.92;
+    ((threshold - used as f64) / threshold * 100.0).max(0.0)
 }
 
 const TITLE_MAX: usize = 60;
@@ -530,6 +548,9 @@ impl Session {
             outstanding_turns: 0,
             last_total_cost: None,
             streaming_text: None,
+            turn_started_at: None,
+            streamed_chars: 0,
+            last_context_tokens: 0,
         }
     }
 
@@ -758,7 +779,11 @@ impl Session {
                             self.stream_delta("");
                         }
                     }
-                    StreamKind::TextDelta { text, .. } => self.stream_delta(text),
+                    StreamKind::TextDelta { text, .. } => {
+                        self.streamed_chars += text.chars().count();
+                        self.stream_delta(text);
+                    }
+                    StreamKind::ThinkingDelta { chars, .. } => self.streamed_chars += chars,
                     StreamKind::BlockStop { .. } | StreamKind::MessageStop => {
                         self.close_streaming()
                     }
@@ -796,10 +821,7 @@ impl Session {
                         self.mode = Some(m.to_owned());
                     }
                 } else if !is_init {
-                    let err = cr
-                        .error
-                        .clone()
-                        .unwrap_or_else(|| "unknown error".into());
+                    let err = cr.error.clone().unwrap_or_else(|| "unknown error".into());
                     self.note(
                         NoteKind::Error,
                         format!("Claude Code rejected a control request: {err}"),
@@ -908,6 +930,11 @@ impl Session {
 
         if let Some(m) = &a.model {
             self.set_real_model(m);
+        }
+        let u = &a.usage;
+        let ctx = u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens;
+        if ctx > 0 {
+            self.last_context_tokens = ctx;
         }
         if self.session_id.is_none() {
             self.session_id = a.session_id.clone();
@@ -1340,6 +1367,8 @@ impl AppState {
                         attachments: attachments.clone(),
                     });
                     s.outstanding_turns += 1;
+                    s.turn_started_at = Some(std::time::Instant::now());
+                    s.streamed_chars = 0;
                     if !s.is_finished()
                         && !matches!(s.status, SessionStatus::Pending(PendingReason::Permission))
                     {
@@ -1508,6 +1537,23 @@ mod command_tests {
     fn case_insensitive() {
         let cmds = vec![cmd("Compact", &[], false)];
         assert_eq!(filter_commands(&cmds, "COMP", 5).len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod context_tests {
+    use super::*;
+
+    #[test]
+    fn context_left_uses_model_window() {
+        // 200k window: threshold 184k.
+        assert_eq!(context_left_percent(Some("claude-opus"), 0), 100.0);
+        let half = context_left_percent(Some("claude-opus"), 92_000);
+        assert!((half - 50.0).abs() < 1e-9);
+        assert_eq!(context_left_percent(None, 500_000), 0.0);
+        // 1M window: threshold 920k.
+        let p = context_left_percent(Some("claude-opus[1m]"), 460_000);
+        assert!((p - 50.0).abs() < 1e-9);
     }
 }
 

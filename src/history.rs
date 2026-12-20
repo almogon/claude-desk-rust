@@ -378,5 +378,5 @@ pub fn load_session(path: &Path) -> std::io::Result<LoadedSession> {
         .or(first_prompt)
         .map(|t| truncate_title(&t, HISTORY_TITLE_MAX))
         .unwrap_or_else(|| "(untitled)".to_owned());
-Ok(out)
+    Ok(out)
 }

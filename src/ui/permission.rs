@@ -187,7 +187,8 @@ pub fn card(
                 };
                 let note_id = ui.make_persistent_id(("perm_note", &p.request_id));
                 let focused = ui.memory(|m| m.focused());
-                let can_keys = owns && !st.deny_open && (focused.is_none() || focused == Some(note_id));
+                let can_keys =
+                    owns && !st.deny_open && (focused.is_none() || focused == Some(note_id));
 
                 let mut confirm: Option<usize> = None;
                 if can_keys {
@@ -345,8 +346,7 @@ pub fn card(
                         .desired_width(f32::INFINITY),
                 );
                 ui.horizontal(|ui| {
-                    let confirm =
-                        egui::Button::new(RichText::new("Confirm").color(BG)).fill(RED);
+                    let confirm = egui::Button::new(RichText::new("Confirm").color(BG)).fill(RED);
                     if ui.add(confirm).clicked() {
                         let message = if reason.trim().is_empty() {
                             if is_plan {
@@ -414,10 +414,7 @@ fn tool_choices(p: &PermissionItem) -> Vec<Choice> {
     } else if let Some(mode) = p.accept_edits_suggestion() {
         out.push(choice(
             "Yes, and accept edits this session",
-            Some(
-                "Following edits won't ask for permission until the session ends."
-                    .to_owned(),
-            ),
+            Some("Following edits won't ask for permission until the session ends.".to_owned()),
             ChoiceKind::Allow(vec![mode.clone()]),
         ));
     }

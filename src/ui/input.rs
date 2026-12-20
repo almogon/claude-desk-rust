@@ -13,7 +13,7 @@ use super::theme::{self, ACCENT, BG, LINE, MUTED, R_CARD, RAISED, RED, SURFACE};
 use super::{Action, DeckApp, reading_column};
 use crate::protocol::{Attachment, SlashCommand};
 use crate::session::SessionKey;
-use crate::state::{SessionStatus, filter_commands};
+use crate::state::{SessionStatus, context_left_percent, filter_commands};
 
 /// Pasted text longer than this becomes an attachment instead of going into the box.
 const LONG_PASTE_LINES: usize = 15;
@@ -261,12 +261,42 @@ fn command_row(ui: &mut Ui, c: &SlashCommand, selected: bool, id: egui::Id) -> b
     resp.clicked()
 }
 
+/// Line under the prompt box: permission mode hint (left), context left (right).
+fn status_line(ui: &mut Ui, mode: Option<&str>, ctx_left: Option<f64>) {
+    let (text, color) = match mode {
+        Some("acceptEdits") => ("⏵⏵ accept edits on (shift+tab to cycle)", theme::PURPLE),
+        Some("plan") => ("⏸ plan mode on (shift+tab to cycle)", theme::TEAL),
+        Some("auto" | "bypassPermissions") => {
+            ("⏵⏵ auto mode on (shift+tab to cycle)", theme::AMBER)
+        }
+        _ => ("? for shortcuts", MUTED),
+    };
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(text).small().color(color));
+        if let Some(p) = ctx_left
+            && p <= 20.0
+        {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("Context left until auto-compact: {p:.0}%"))
+                        .small()
+                        .color(MUTED),
+                );
+            });
+        }
+    });
+}
+
 pub fn show(ui: &mut Ui, app: &mut DeckApp, key: SessionKey, actions: &mut Vec<Action>) {
     let Some(s) = app.state.session(key) else {
         return;
     };
     let status = s.status.clone();
     let has_id = s.session_id.is_some();
+    let mode = s.mode.clone();
+    let ctx_left = (s.last_context_tokens > 0)
+        .then(|| context_left_percent(s.model.as_deref(), s.last_context_tokens));
     let alive = app.is_alive(key);
 
     egui::Panel::bottom("input_panel")
@@ -427,7 +457,10 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, key: SessionKey, actions: &mut Vec<A
             reading_column(ui, |ui| {
                 Frame::new()
                     .fill(RAISED)
-                    .stroke(Stroke::new(1.0, if focused { ACCENT } else { LINE }))
+                    .stroke(Stroke::new(
+                        1.0,
+                        if focused { theme::LINE_FOCUS } else { LINE },
+                    ))
                     .corner_radius(R_CARD)
                     .inner_margin(Margin::symmetric(10, 8))
                     .show(ui, |ui| {
@@ -439,6 +472,7 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, key: SessionKey, actions: &mut Vec<A
                             ui.add_space(4.0);
                         }
                         ui.horizontal_top(|ui| {
+                            ui.label(RichText::new(">").color(MUTED));
                             let btn_w = 92.0;
                             let edit_w = (ui.available_width() - btn_w - 8.0).max(80.0);
                             let line_h = ui.text_style_height(&egui::TextStyle::Body);
@@ -487,6 +521,7 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, key: SessionKey, actions: &mut Vec<A
                             }
                         });
                     });
+                status_line(ui, mode.as_deref(), ctx_left);
             });
             if send && (!draft.text.trim().is_empty() || !draft.attachments.is_empty()) {
                 let text = draft.text.trim().to_owned();

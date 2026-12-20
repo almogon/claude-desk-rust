@@ -582,7 +582,7 @@ pub enum StreamKind {
     BlockStart { index: u32, block: ContentBlock },
     TextDelta { index: u32, text: String },
     InputJsonDelta { index: u32, partial_json: String },
-    ThinkingDelta { index: u32 },
+    ThinkingDelta { index: u32, chars: usize },
     BlockStop { index: u32 },
     MessageDelta { stop_reason: Option<String> },
     MessageStop,
@@ -616,7 +616,10 @@ impl StreamEvent {
                         index,
                         partial_json: get_str(&d, "partial_json").unwrap_or_default(),
                     },
-                    Some("thinking_delta") => StreamKind::ThinkingDelta { index },
+                    Some("thinking_delta") => StreamKind::ThinkingDelta {
+                        index,
+                        chars: get_str(&d, "thinking").map_or(0, |t| t.chars().count()),
+                    },
                     _ => StreamKind::Other(ev),
                 }
             }

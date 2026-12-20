@@ -129,14 +129,7 @@ pub fn show(ui: &mut Ui, app: &mut DeckApp, actions: &mut Vec<Action>) {
                         .column(Column::exact(90.0))
                         .column(Column::exact(80.0))
                         .header(22.0, |mut h| {
-                            for t in [
-                                "",
-                                "Type",
-                                "Description",
-                                "Activity",
-                                "Duration",
-                                "Tools",
-                            ] {
+                            for t in ["", "Type", "Description", "Activity", "Duration", "Tools"] {
                                 h.col(|ui| {
                                     ui.label(theme::muted(t));
                                 });
